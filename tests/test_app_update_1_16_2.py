@@ -67,7 +67,10 @@ def test_configured_repo_accepts_owner_and_name_only(monkeypatch):
     assert updater.configured_repo({"update_repo": "https://evil.example/x"}) == ""
     assert updater.configured_repo({"update_repo": "a/b/c"}) == ""
     assert updater.configured_repo({"update_repo": "a b/c"}) == ""
-    assert updater.configured_repo({}) == updater.DEFAULT_UPDATE_REPO == ""
+    assert updater.DEFAULT_UPDATE_REPO == "DenShifter/FlowBatch-Studio"
+    assert updater.configured_repo({}) == "DenShifter/FlowBatch-Studio"
+    monkeypatch.setattr(updater, "DEFAULT_UPDATE_REPO", "")
+    assert updater.configured_repo({}) == ""
 
 
 def test_environment_overrides_settings(monkeypatch):
@@ -249,7 +252,8 @@ def server(tmp_path, monkeypatch):
     httpd.server_close()
 
 
-def test_status_route_says_when_updates_are_not_configured(server):
+def test_status_route_says_when_updates_are_not_configured(server, monkeypatch):
+    monkeypatch.setattr(updater, "DEFAULT_UPDATE_REPO", "")
     _state, base = server
     status, data = _call(base, "/api/app/update")
     assert status == 200

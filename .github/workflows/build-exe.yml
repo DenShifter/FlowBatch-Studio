@@ -1,0 +1,70 @@
+name: Build & Release FlowBatchStudio.exe
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Необязательно: создать/обновить GitHub Release с этим тегом (например v1.16.2). Оставьте пустым, чтобы просто собрать артефакт .exe"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-exe:
+    name: Build Windows Installer / Launcher (.exe)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build FlowBatchStudio.exe via build_exe.bat
+        shell: cmd
+        run: call build_exe.bat < nul
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "FlowBatchStudio.exe")) {
+            Write-Error "FlowBatchStudio.exe was not generated!"
+            exit 1
+          }
+          $hash = (Get-FileHash -Path "FlowBatchStudio.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  FlowBatchStudio.exe" | Out-File -FilePath "FlowBatchStudio.exe.sha256" -Encoding ascii -NoNewline
+          Write-Host "Built FlowBatchStudio.exe ($((Get-Item FlowBatchStudio.exe).Length) bytes)"
+          Write-Host "SHA256: $hash"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlowBatchStudio-windows-exe
+          path: |
+            FlowBatchStudio.exe
+            FlowBatchStudio.exe.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (on tag push or manual tag input)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+        shell: pwsh
+        run: |
+          $tag = $env:TAG_NAME.Trim()
+          Write-Host "Publishing release for tag: $tag"
+          gh release view "$tag" >$null 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$tag" FlowBatchStudio.exe FlowBatchStudio.exe.sha256 --clobber
+          } else {
+            gh release create "$tag" FlowBatchStudio.exe FlowBatchStudio.exe.sha256 --title "FlowBatch Studio $tag" --generate-notes
+          }

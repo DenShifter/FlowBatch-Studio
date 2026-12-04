@@ -1,4 +1,9 @@
 .venv/
+.build_venv/
+build/
+dist/
+FlowBatchStudio.exe
+FlowBatchStudio.exe.sha256
 __pycache__/
 .pytest_cache/
 *.py[cod]

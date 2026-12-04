@@ -1,0 +1,3 @@
+# Only for running automated tests during development.
+-r requirements.txt
+pytest>=8,<10

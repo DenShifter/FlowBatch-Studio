@@ -1,3 +1,2 @@
 playwright>=1.48,<2
-pytest>=8,<10
 argostranslate>=1.11.0,<2

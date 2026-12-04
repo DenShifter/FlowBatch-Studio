@@ -47,7 +47,7 @@ def is_newer(latest: str, current: str) -> bool:
     return new is not None and old is not None and new > old
 
 
-DEFAULT_UPDATE_REPO = ""  # owner/repo of the GitHub repository with the releases, set before the first release
+DEFAULT_UPDATE_REPO = "DenShifter/FlowBatch-Studio"  # owner/repo of the GitHub repository with the releases
 
 
 def configured_repo(settings: dict | None = None) -> str:
