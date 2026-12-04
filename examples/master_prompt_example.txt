@@ -1,0 +1,7 @@
+SCENE 001 | 00:00–00:07 | 7 seconds
+PROMPT: A cinematic wide establishing shot of a mountain village at sunrise, realistic documentary style.
+Narration excerpt: “Когда первые лучи коснулись гор, маленькая деревня уже просыпалась.”
+
+SCENE 002 | 00:07–00:14 | 7 seconds
+PROMPT: A slow close-up of a wooden window with warm light coming through, cinematic realism.
+Narration excerpt: “За старым окном начинался новый день, тихий и полный надежды.”
