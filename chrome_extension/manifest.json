@@ -1,0 +1,82 @@
+{
+  "manifest_version": 3,
+  "name": "FlowBatch Studio — Flow & AI Studio",
+  "version": "1.16.17",
+  "description": "Starts and stops Flow/TTS queues from visible service tabs, automates scene prompts, switches tabs for the automatic mode, and supports operator-confirmed Google account selection.",
+  "permissions": [
+    "storage",
+    "debugger",
+    "tabs",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8765/*",
+    "http://127.0.0.1:8766/*",
+    "http://127.0.0.1:8767/*",
+    "http://127.0.0.1:8768/*",
+    "http://127.0.0.1:8769/*",
+    "http://127.0.0.1:8770/*",
+    "http://127.0.0.1:8080/*",
+    "https://labs.google/*",
+    "https://flow.google.com/*",
+    "https://aistudio.google.com/*",
+    "https://accounts.google.com/*",
+    "https://flow-content.google/*",
+    "https://*.flow-content.google/*",
+    "https://googleusercontent.com/*",
+    "https://*.googleusercontent.com/*",
+    "https://storage.googleapis.com/*"
+  ],
+  "background": {
+    "service_worker": "service_worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://labs.google/fx/tools/flow*",
+        "https://flow.google.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://aistudio.google.com/*"
+      ],
+      "js": [
+        "voice_audio.js",
+        "voice_content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://labs.google/fx/tools/flow*",
+        "https://flow.google.com/*",
+        "https://aistudio.google.com/*",
+        "https://accounts.google.com/*"
+      ],
+      "js": [
+        "account_switch.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "http://127.0.0.1:8765/*",
+        "http://127.0.0.1:8766/*",
+        "http://127.0.0.1:8767/*",
+        "http://127.0.0.1:8768/*",
+        "http://127.0.0.1:8769/*",
+        "http://127.0.0.1:8770/*",
+        "http://127.0.0.1:8080/*"
+      ],
+      "js": [
+        "dashboard_bridge.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

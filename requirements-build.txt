@@ -1,0 +1,4 @@
+# Only for building FlowBatchStudio.exe (build_exe.bat). Not needed to run the program.
+pyinstaller>=6.0
+pystray>=0.19
+pillow>=10.0
