@@ -539,7 +539,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   const queueTypes = [
-    "FLOW_START", "FLOW_STOP", "FLOW_NEXT", "FLOW_STATUS", "FLOW_CAPTURE_IMAGE", "FLOW_REPORT", "FLOW_RETRY", "FLOW_REQUEUE",
+    "FLOW_START", "FLOW_STOP", "FLOW_NEXT", "FLOW_STATUS", "FLOW_CAPTURE_IMAGE", "FLOW_REPORT", "FLOW_RETRY", "FLOW_REQUEUE", "FLOW_LOG", "FLOW_DIAGNOSTIC",
     "VOICE_PLAN", "VOICE_START", "VOICE_SETTINGS_GET", "VOICE_NEXT", "VOICE_STATUS", "VOICE_REPORT", "VOICE_REPORT_BATCH", "VOICE_REQUEUE", "VOICE_STOP", "VOICE_RETRY", "VOICE_CONTINUE"
   ];
   if (!message || !queueTypes.includes(message.type)) {
@@ -559,7 +559,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const task = async () => {
     if (message.type === "FLOW_START") {
       await ensureAccountGate("flow");
-      return localApi("/api/flow/queue", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      return localApi("/api/flow/queue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(message.result || {})
+      });
+    }
+    if (message.type === "FLOW_LOG") {
+      return localApi("/api/flow/log", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(message.result || {})
+      });
+    }
+    if (message.type === "FLOW_DIAGNOSTIC") {
+      const payload = { ...(message.result || {}), url: senderUrl };
+      if (!payload.screenshot && sender?.tab) {
+        try {
+          payload.screenshot = await captureScreenshotTab(sender.tab);
+        } catch (_) {}
+      }
+      return localApi("/api/flow/diagnostic", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
     }
     if (message.type === "FLOW_STOP") {
       return localApi("/api/flow/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });

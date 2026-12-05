@@ -719,6 +719,6 @@ def test_build_script_source_contains_no_bat_launchers_reference():
 # ---------------------------------------------------------------- version
 
 def test_version_is_1_16_2():
-    assert flowbatch.__version__ == "1.16.3"
+    assert flowbatch.__version__ == "1.16.4"
     assert launcher.APP_VERSION == flowbatch.__version__
     assert launcher.PYTHON_VERSION == "3.11.9"
