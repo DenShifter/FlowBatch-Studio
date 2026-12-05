@@ -180,7 +180,7 @@ def test_render_project_embeds_each_audio_and_times_subtitles_to_its_clip(tmp_pa
     assert all(call["include_audio_track"] for call in scene_calls)
     subtitles = result["srt"].read_text(encoding="utf-8-sig")
     assert "00:00:00,000 --> 00:00:01,500" in subtitles
-    assert "00:00:02,000 --> 00:00:03,200" in subtitles
+    assert "00:00:01,600 --> 00:00:02,800" in subtitles
     concat_call = next(call for call in ffmpeg_calls if "concat" in call)  # 1.15.51: normalization runs first
     assert "0:a:0" in concat_call  # concatenation keeps embedded scene audio
     final_mux = ffmpeg_calls[-1]
@@ -193,22 +193,36 @@ def test_render_project_embeds_each_audio_and_times_subtitles_to_its_clip(tmp_pa
     assert manifest["audio_scene_count"] == 2
 
 
-def test_render_project_rejects_missing_audio_for_a_narrated_scene(tmp_path, monkeypatch):
+def test_render_project_falls_back_to_script_duration_when_narrated_scene_audio_is_missing(tmp_path, monkeypatch):
     image = tmp_path / "frame.png"
     image.write_bytes(b"image placeholder")
     audio_1 = tmp_path / "001.wav"
     audio_1.write_bytes(b"audio 1")
     scenes = [
-        SceneSpec(number=1, prompt="first", start_sec=0, end_sec=1, narration="First.", image_path=image),
-        SceneSpec(number=2, prompt="second", start_sec=1, end_sec=2, narration="Second.", image_path=image),
+        SceneSpec(number=1, prompt="first", start_sec=0, end_sec=3, narration="First.", image_path=image),
+        SceneSpec(number=2, prompt="second", start_sec=3, end_sec=6, narration="Second.", image_path=image),
     ]
-    monkeypatch.setattr("flowbatch.renderer._probe_audio_duration", lambda *_args: 1.0)
+    rendered = []
+    logs = []
 
-    with pytest.raises(RenderError, match="Неполный набор озвучки.*002"):
-        render_project(
-            scenes, tmp_path / "missing-audio-output", ffmpeg="ffmpeg-test", fps=30,
-            audio_files=[audio_1],
-        )
+    def fake_scene(_ffmpeg, scheduled, output_file, **kwargs):
+        rendered.append((scheduled, kwargs))
+        output_file.write_bytes(b"clip")
+
+    monkeypatch.setattr("flowbatch.renderer._render_scene_clip", fake_scene)
+    monkeypatch.setattr("flowbatch.renderer._run_ffmpeg", lambda _ffmpeg, args, **_kw: Path(args[-1]).write_bytes(b"video"))
+    monkeypatch.setattr("flowbatch.renderer._probe_audio_duration", lambda *_args: 1.2)
+
+    result = render_project(
+        scenes, tmp_path / "missing-audio-output", ffmpeg="ffmpeg-test", fps=30,
+        audio_files=[audio_1], log=logs.append, bg_music_enabled=False,
+    )
+
+    assert rendered[0][0].frames == 39  # 1.2 s + 0.1 s pad_tail = 1.3 s at 30 fps
+    assert rendered[1][0].frames == 90  # missing audio -> keeps 3.0 s script timing
+    assert rendered[1][1]["audio_file"] is None and rendered[1][1]["include_audio_track"] is True
+    assert any("002" in warning for warning in result["warnings"])
+    assert any("002" in line for line in logs)
 
 
 def test_render_project_rejects_incomplete_legacy_full_track_before_rendering(tmp_path, monkeypatch):
@@ -264,15 +278,15 @@ def test_render_project_extends_overlong_scene_and_shifts_following_scenes(tmp_p
     assert rendered[0].start_sec == 0
     assert rendered[0].end_sec == 1.6  # 1.5 s speech plus 0.1 s tail margin
     assert rendered[1].start_sec == 2.6  # later scenes shift while the original 1 s gap remains
-    assert rendered[1].end_sec == 3.6
-    assert result["duration_sec"] == 3.6
+    assert rendered[1].end_sec == 3.2  # Audio-Driven Duration: 0.5 s speech + 0.1 s tail margin = 0.6 s
+    assert result["duration_sec"] == 3.2
     subtitles = result["srt"].read_text(encoding="utf-8-sig")
     assert "00:00:02,600 --> 00:00:03,100" in subtitles
     timeline = result["timeline"].read_text(encoding="utf-8-sig")
-    assert "002,2.600000,3.600000" in timeline
+    assert "002,2.600000,3.200000" in timeline
     manifest = json.loads(result["manifest"].read_text(encoding="utf-8"))
     assert manifest["master_duration_seconds"] == 3.0
-    assert manifest["duration_seconds"] == 3.6
+    assert manifest["duration_seconds"] == 3.2
     assert manifest["timeline_adjusted_to_audio"] is True
     assert manifest["retimed_scenes"][0]["number"] == 1
 
