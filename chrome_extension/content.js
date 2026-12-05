@@ -167,6 +167,39 @@
     if (detail) detailNode.textContent = detail;
   }
 
+  function logFlowStep(number, stage, message = "") {
+    send("FLOW_LOG", { number: number || null, stage: String(stage || "step"), message: String(message || "") })
+      .catch(() => {});
+  }
+
+  async function saveFlowDiagnostic(number, stage, reason = "") {
+    let htmlSnippet = "";
+    try {
+      const box = findPromptField() ? flowPromptBox(findPromptField()) : null;
+      const bodyText = String(document.body?.innerText || "").slice(0, 6000);
+      const boxHtml = box ? box.outerHTML.slice(0, 48000) : String(document.body?.innerHTML || "").slice(0, 48000);
+      htmlSnippet = `<!-- visibleText:\n${bodyText.replace(/-->/g, "-- >")}\n-->\n${boxHtml}`;
+    } catch (_) {}
+    try {
+      await send("FLOW_DIAGNOSTIC", {
+        number: Number(number) || 0,
+        stage: String(stage || "failure"),
+        reason: String(reason || ""),
+        html: htmlSnippet
+      });
+    } catch (_) {}
+  }
+
+  function blockingOverlayReason() {
+    const modals = queryAllDeep("[role='dialog'][aria-modal='true'],[aria-modal='true'],.cdk-overlay-backdrop-showing")
+      .filter(element => isVisible(element) && element.getRootNode() !== shadow && !host.contains(element));
+    if (modals.length) {
+      const text = String(modals[0].innerText || modals[0].textContent || "").replace(/\s+/g, " ").trim().slice(0, 90);
+      return `открыто модальное окно/оверлей${text ? ` («${text}»)` : ""}`;
+    }
+    return "";
+  }
+
   let latestTimer = null;
   let latestTimerAt = 0;
   function fmtTimerClock(ms) {
@@ -510,10 +543,22 @@
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       if (latestQueue?.status === "stopped") throw new Error("Очередь остановлена пользователем.");
+      const modalReason = blockingOverlayReason();
+      if (modalReason) {
+        showStatus("Ожидаю закрытия диалога на странице Flow…", `Причина ожидания: ${modalReason}.`);
+        await wait(600);
+        continue;
+      }
+      if (flowActivityVisible()) {
+        showStatus("Ожидаю завершения предыдущей генерации Flow…", "Защита от параллельного запуска: жду разблокировки композера.");
+        await wait(600);
+        continue;
+      }
       const field = findPromptField();
+      const fieldEnabled = field && !field.disabled && field.getAttribute("aria-disabled") !== "true";
       // Flow often disables its submit control until a prompt is present.
       const button = findGenerateButton(true, field);
-      if (field && button) return { field, button };
+      if (field && fieldEnabled && button) return { field, button };
       if (!field && !projectCreationAttempted) {
         const newProjectButton = findNewFlowProjectButton();
         if (newProjectButton) {
@@ -547,15 +592,30 @@
     const startedAt = Date.now();
     const expected = normalizePromptText(prompt);
     let lastReason = "кнопка отправки Flow не найдена в композере";
+    let emptyRefillCount = 0;
+    await wait(350); // Short React/SPA settle pause so button state updates after setText
     while (Date.now() - startedAt < timeoutMs) {
       if (latestQueue?.status === "stopped") throw new Error("Очередь остановлена пользователем.");
+      const modalReason = blockingOverlayReason();
+      if (modalReason) {
+        lastReason = modalReason;
+        await wait(300);
+        continue;
+      }
       const field = findPromptField();
       const button = findGenerateButton(true, field);
       const value = field ? normalizePromptText(readText(field)) : "";
+      if (field && !value && emptyRefillCount < 2) {
+        emptyRefillCount += 1;
+        setText(field, prompt);
+        await wait(350);
+        continue;
+      }
       if (field && value && value !== expected) {
         throw new Error("Поле Flow изменилось после ввода; промпт не отправлен, чтобы не создать не ту сцену.");
       }
       if (!field) lastReason = "поле промпта Flow не найдено";
+      else if (field.disabled || field.getAttribute("aria-disabled") === "true") lastReason = "поле промпта Flow временно заблокировано";
       else if (value !== expected) lastReason = "текст в поле Flow ещё не совпал с промптом";
       else if (!button) lastReason = "кнопка отправки Flow не найдена в композере";
       else if (button.disabled || button.getAttribute("aria-disabled") === "true") lastReason = `кнопка «${buttonLabel(button) || "без названия"}» неактивна`;
@@ -563,7 +623,7 @@
         // Confirm again against the current DOM; Flow may replace the composer during state updates.
         const liveField = findPromptField();
         const liveButton = findGenerateButton(true, liveField);
-        if (liveField?.isConnected && promptTextMatches(readText(liveField), prompt) && liveButton?.isConnected && !liveButton.disabled && liveButton.getAttribute("aria-disabled") !== "true") {
+        if (liveField?.isConnected && promptTextMatches(readText(liveField), prompt) && liveButton?.isConnected && !liveButton.disabled && liveButton.getAttribute("aria-disabled") !== "true" && !blockingOverlayReason()) {
           return { field: liveField, button: liveButton };
         }
         lastReason = "Flow перестроил композер после ввода";
@@ -712,24 +772,33 @@
     return false;
   }
 
-  async function waitForSubmission(item, timeoutMs = 45000) {
+  async function waitForSubmission(item, timeoutMs = 15000) {
     const startedAt = Date.now();
     while (Date.now() - startedAt < timeoutMs) {
       const flowError = newFlowErrorMessage(item);
       if (flowError) throw explicitFlowFailure(flowError);
       if (submissionAcknowledged(item)) {
         item.acknowledged = true;
+        logFlowStep(item.number, "start_confirmed", `старт генерации подтверждён (${item.activationMethod || "click"})`);
         return;
       }
-      await wait(400);
+      await wait(350);
     }
-    // Report what is visible now, so the held message says whether the click likely landed.
+    // Report what is visible now, so we know whether Flow simply ignored the click without starting anything.
     const field = findPromptField();
     const promptStillInField = Boolean(field) && promptTextMatches(readText(field), item.prompt);
     const liveButton = findGenerateButton(true, field);
-    const buttonState = !liveButton ? "не найдена" : (liveButton.disabled || liveButton.getAttribute("aria-disabled") === "true") ? "неактивна" : "активна";
-    throw new Error(`После ${item.activationMethod || "действия пользователя"} Flow не подтвердил запуск за 45 с: индикатор генерации и новый результат не видны (кнопка «${item.buttonLabel || "неизвестная"}»). `
-      + `Сейчас: промпт ${promptStillInField ? "всё ещё в поле" : "не в поле"}, кнопка ${buttonState}. Сцена не помечена готовой. Повторно не нажимал: проверьте Flow и не нажимайте вручную, пока не убедитесь, что генерации нет.`);
+    const buttonEnabled = Boolean(liveButton) && !liveButton.disabled && liveButton.getAttribute("aria-disabled") !== "true";
+    const buttonState = !liveButton ? "не найдена" : buttonEnabled ? "активна" : "неактивна";
+    const err = new Error(
+      `После ${item.activationMethod || "клика"} Flow не подтвердил запуск за ${Math.round(timeoutMs / 1000)} с: `
+      + `индикатор генерации и новый результат не видны (кнопка «${item.buttonLabel || "неизвестная"}»). `
+      + `Сейчас: промпт ${promptStillInField ? "всё ещё в поле" : "не в поле"}, кнопка ${buttonState}.`
+    );
+    err.clickIgnored = Boolean(
+      !item.ambiguousClick && !item.busySeen && !item.fieldChanged && !flowActivityVisible() && !newMediaExists(item.baseline || new Set()) && buttonEnabled
+    );
+    throw err;
   }
 
   async function waitForResult(prompt) {
@@ -933,9 +1002,11 @@
     requeueButton.textContent = "Вернуть текущую в очередь";
     const item = heldPrompt;
     let retryAfterPause = false;
+    let retryDelayMs = 3000;
     try {
       if (!item.submitted) {
         if (stopRequested || latestQueue?.status === "stopped") throw new Error("Очередь остановлена до отправки сцены.");
+        logFlowStep(item.number, "wait_ready", "ожидание готовности поля промпта и кнопки генерации");
         const { field } = await waitForControls(item);
         if (stopRequested || latestQueue?.status === "stopped") throw new Error("Очередь остановлена до отправки сцены.");
         const before = mediaSignatures();
@@ -957,7 +1028,9 @@
         item.buttonLabel = buttonLabel(button) || "кнопка в композере Nano Banana/Imagen";
         item.submitted = true; // Set before sending input: any lost reply must not trigger a blind second click.
         item.submittedAt = Date.now();
+        item.ambiguousClick = false;
         item.activationMethod = "клик по проверенной кнопке Flow";
+        logFlowStep(item.number, "click", `клик по кнопке «${item.buttonLabel}» (попытка ${(Number(item.submitRetries) || 0) + 1}/3)`);
         showStatus(
           `Нажимаю кнопку генерации сцены ${String(item.number).padStart(3, "0")}…`,
           `Композер Nano Banana/Imagen проверен · цель: «${item.buttonLabel}» · отправляю браузерный клик и жду подтверждение Flow.`
@@ -968,19 +1041,21 @@
         } catch (error) {
           // The reply may have been lost after Chrome already delivered the input.
           // Keep submitted=true and monitor; never auto-send another click here.
+          item.ambiguousClick = true;
           item.activationMethod = "клик отправлен/статус ответа неясен";
           throw new Error(`Не удалось получить результат браузерного клика: ${error.message}. Проверяю Flow без повторного нажатия, чтобы не создать дубль.`);
         }
         if (clickResult?.ok) {
           item.activationMethod = clickResult.method || "Chrome Debugger mouse click";
         } else if (clickResult?.dispatched) {
+          item.ambiguousClick = true;
           item.activationMethod = "частичный браузерный клик (результат неоднозначен)";
           showStatus("Клик отправлен, ответ Chrome неоднозначен — проверяю Flow", clickResult.error || "Повторно кнопку не нажимаю, чтобы не создать дубль.");
         } else if (clickResult?.fallbackSafe === false) {
           item.submitted = false;
           item.submittedAt = null;
           item.activationMethod = "отправка не начиналась: живой композер изменился";
-          throw new Error(`${clickResult.error || "Композер Flow изменился перед нажатием."} Отправка не происходила; сцена оставлена на паузе.`);
+          throw new Error(`${clickResult.error || "Композер Flow изменился перед нажатием."} Отправка не происходила; повторю подготовку сцены.`);
         } else {
           // The debugger explicitly confirms that it sent no mouse press, so a normal DOM click is a safe fallback.
           // It may still be ignored by Flow; subsequent confirmation remains mandatory.
@@ -998,16 +1073,39 @@
       item.resultReady = true;
       await completePrompt("done");
     } catch (error) {
-      if (!item.submitted && !stopRequested && latestQueue?.status !== "stopped" && (Number(item.preClickRetries) || 0) < 2) {
+      if (!item.submitted && !stopRequested && latestQueue?.status !== "stopped" && (Number(item.preClickRetries) || 0) < 3) {
         // Nothing was clicked (submitted is still false), so trying again cannot create a duplicate scene.
         item.preClickRetries = (Number(item.preClickRetries) || 0) + 1;
+        retryDelayMs = 2000 * item.preClickRetries;
         retryAfterPause = true;
-        showStatus("Кнопка Flow ещё не готова — повторю поиск через 3 с", `${error.message} Генерацию не нажимал.`);
+        logFlowStep(item.number, "pre_click_retry", `кнопка ещё не готова (${error.message}), повтор ${item.preClickRetries}/3 через ${retryDelayMs / 1000} с`);
+        showStatus(`Кнопка Flow ещё не готова — повтор ${item.preClickRetries}/3`, `${error.message} Генерацию не нажимал.`);
+      } else if (error?.clickIgnored && !stopRequested && latestQueue?.status !== "stopped" && (Number(item.submitRetries) || 0) < 2) {
+        // Flow ignored the click: button is still enabled, no busy spinner or new media appeared.
+        // Reset submitted state and retry with increasing backoff (2s -> 5s), re-verifying/re-inserting prompt.
+        item.submitRetries = (Number(item.submitRetries) || 0) + 1;
+        item.submitted = false;
+        item.submittedAt = null;
+        retryDelayMs = item.submitRetries === 1 ? 2000 : 5000;
+        retryAfterPause = true;
+        logFlowStep(item.number, "submit_retry", `старт не подтверждён, повтор клика ${item.submitRetries}/2 через ${retryDelayMs / 1000} с`);
+        showStatus(
+          `Flow проигнорировал клик — повтор ${item.submitRetries}/2 через ${retryDelayMs / 1000} с…`,
+          `${error.message} Перепроверяю поле промпта и нажимаю снова.`
+        );
       } else if (error?.explicitFlowFailure && item.submitted) {
+        await saveFlowDiagnostic(item.number, "explicit_error", error.message);
         await completePrompt("error", error.message, true);
       } else if ((stopRequested || latestQueue?.status === "stopped") && !item.submitted) {
         await completePrompt("stopped", error.message);
+      } else if ((!item.submitted || error?.clickIgnored) && !stopRequested && latestQueue?.status !== "stopped") {
+        // All safe launch attempts for this scene failed — save screenshot + HTML diagnostic and requeue cleanly
+        // so the rest of the batch continues without crashing or hanging.
+        logFlowStep(item.number, "launch_failed_requeue", `исчерпаны попытки запуска (${error.message}), сохраняю диагностику и переношу в конец очереди`);
+        await saveFlowDiagnostic(item.number, "launch_failed", error.message);
+        await requeueAfterSaveFailure(item, `Не удалось запустить сцену после повторов: ${error.message}`);
       } else {
+        await saveFlowDiagnostic(item.number, "ambiguous_pause", error.message);
         const acknowledged = Boolean(item.acknowledged);
         showStatus(
           !item.submitted ? "Очередь поставлена на паузу" : acknowledged ? "Flow принял промпт; ожидаю изображение" : "Нажатие генерации не подтверждено",
@@ -1022,7 +1120,7 @@
       }
     } finally {
       processing = false;
-      if (retryAfterPause) setTimeout(() => { if (heldPrompt === item) runHeldPrompt(); }, 3000);
+      if (retryAfterPause) setTimeout(() => { if (heldPrompt === item) runHeldPrompt(); }, retryDelayMs);
     }
   }
 
@@ -1118,6 +1216,14 @@
         };
         $("scene").textContent = `Текущая сцена: ${String(next.number).padStart(3, "0")}`;
         runHeldPrompt();
+      } else if (next.state === "pacing") {
+        $("scene").textContent = next.next_number
+          ? `Пауза перед сценой ${pad3(next.next_number)}`
+          : "";
+        showStatus(
+          "Пауза темпа между сценами Flow…",
+          `Жду ${Number(next.retry_after_seconds) || 1} с перед запуском следующей сцены, чтобы интерфейс успел разблокироваться.`
+        );
       } else if (next.state === "waiting") {
         $("scene").textContent = next.retry_number
           ? `Повтор сцены ${pad3(next.retry_number)} — после паузы`

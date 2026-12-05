@@ -7,6 +7,7 @@ import binascii
 import hashlib
 import io
 import json
+import math
 import mimetypes
 import os
 import re
@@ -74,6 +75,7 @@ MAX_FLOW_IMAGE_BYTES = 24 * 1024 * 1024
 FLOW_AUTO_RETRY_LIMIT = 1
 FLOW_RETRY_DELAY_SECONDS = 60  # 1.15.54: the one automatic retry of a scene waits 60 s on its own timer
 FLOW_MAX_REQUEUE_PASSES = 3  # 1.15.54: a scene that still fails goes to the end of the queue at most 3 times
+DEFAULT_FLOW_SCENE_PAUSE_SECONDS = 0.0  # configurable inter-scene pacing pause (0-30 s); 0 keeps immediate unit-test behavior
 VOICE_MAX_REQUEUE_PASSES = 3  # 1.15.54: a voice group the extension gives up on goes to the end at most 3 times
 TELEGRAM_SHOT_WAIT_SECONDS = 3.0  # 1.15.54: how long a quota alert waits for the extension's picture
 TELEGRAM_SHOT_MAX_WIDTH = 1920
@@ -671,6 +673,7 @@ class WebState:
         self.flow_retry_history: list[dict] = []
         self.flow_reported_attempts: set[tuple[int, int, str]] = set()
         self.flow_pause_until = 0.0
+        self.flow_scene_pause_seconds = DEFAULT_FLOW_SCENE_PAUSE_SECONDS
         self.flow_requeued: list[dict] = []  # 1.15.54: scenes moved to the end of the queue, with their pass number
         self.flow_status = "idle"
         self.flow_last_seen = 0.0
@@ -1599,15 +1602,24 @@ class WebState:
                 "errors": list(self.flow_errors),
                 "retry_history": [dict(row) for row in self.flow_retry_history],
                 "retry_after_seconds": self._retry_after_locked(now),
+                "scene_pause_seconds": float(self.flow_scene_pause_seconds),
                 "requeued": [dict(row) for row in self.flow_requeued],
                 "extension_connected": bool(self.flow_last_seen and now - self.flow_last_seen < 8),
             }
 
-    def start_flow_queue(self) -> dict:
+    def start_flow_queue(self, options: dict | None = None) -> dict:
         with self.media_operation_lock:
-            return self._start_flow_queue()
+            return self._start_flow_queue(options or {})
 
-    def _start_flow_queue(self) -> dict:
+    def _start_flow_queue(self, options: dict | None = None) -> dict:
+        opts = dict(options or {})
+        raw_pause = opts.get("scene_pause_sec", self.flow_scene_pause_seconds)
+        try:
+            scene_pause = float(DEFAULT_FLOW_SCENE_PAUSE_SECONDS if raw_pause is None else raw_pause)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Пауза между сценами Flow должна быть числом от 0 до 30 секунд.") from exc
+        if not math.isfinite(scene_pause) or not (0.0 <= scene_pause <= 30.0):
+            raise ValueError("Пауза между сценами Flow должна быть от 0 до 30 секунд.")
         if self.jobs.snapshot()["job"]["running"]:
             raise RuntimeError("Остановите текущую задачу перед запуском очереди Flow.")
         with self.voice_lock:
@@ -1641,9 +1653,11 @@ class WebState:
             self.flow_reported_attempts = set()
             self.flow_requeued = []
             self.flow_pause_until = 0.0
+            self.flow_scene_pause_seconds = scene_pause
             self.flow_status = "queued"
             self.flow_last_seen = 0.0
-        self.jobs.log(f"Очередь Flow подготовлена: {len(queued)} сцен без фото.")
+        pause_note = f" (пауза между сценами: {scene_pause:.1f} с)" if scene_pause > 0 else ""
+        self.jobs.log(f"Очередь Flow подготовлена: {len(queued)} сцен без фото{pause_note}.")
         return self.flow_queue_snapshot()
 
     def next_flow_prompt(self) -> dict:
@@ -1664,6 +1678,13 @@ class WebState:
             if not self.flow_pending:
                 self.flow_status = "done" if not self.flow_errors else "done_with_errors"
                 return {"state": self.flow_status}
+            if self.flow_pause_until > now:
+                wait_pause = self.flow_pause_until - now
+                return {
+                    "state": "pacing",
+                    "retry_after_seconds": max(1, int(wait_pause + 0.999)),
+                    "next_number": int(self.flow_pending[0]["number"]),
+                }
             ready = [index for index, row in enumerate(self.flow_pending) if float(row.get("ready_at", 0.0)) <= now]
             if not ready:
                 # 1.15.54: each waiting scene has its own timer; the scenes that are ready go on meanwhile.
@@ -1864,6 +1885,8 @@ class WebState:
                 self.flow_status = "stopped"
             elif self.flow_pending:
                 self.flow_status = "running"
+                if self.flow_scene_pause_seconds > 0:
+                    self.flow_pause_until = time.monotonic() + float(self.flow_scene_pause_seconds)
             else:
                 self.flow_status = "done_with_errors" if self.flow_errors else "done"
             snapshot = {
@@ -1970,6 +1993,58 @@ class WebState:
             snapshot = {"status": self.flow_status, "pending": 0}
         self.jobs.log("Очередь Flow остановлена пользователем.")
         return snapshot
+
+    def log_flow_step(self, number: int | None, stage: str, message: str = "") -> dict:
+        scene_part = f" [сцена {int(number):03d}]" if number else ""
+        stage_part = str(stage or "step").strip()[:48]
+        msg_part = str(message or "").strip()[:400]
+        self.jobs.log(f"Flow{scene_part} ({stage_part}): {msg_part}" if msg_part else f"Flow{scene_part}: {stage_part}")
+        return {"logged": True}
+
+    def save_flow_diagnostic(
+        self,
+        number: int,
+        stage: str,
+        reason: str = "",
+        screenshot_data_url: str = "",
+        dom_summary: str = "",
+        page_url: str = "",
+    ) -> dict:
+        """Save failure screenshot + HTML/DOM diagnostic snapshot into `<project>/flow_diagnostics/`."""
+        scene_num = max(0, int(number or 0))
+        safe_stage = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(stage or "failure"))[:32] or "failure"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        diag_dir = self.project_dir / "flow_diagnostics"
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        saved_files: list[str] = []
+
+        raw_shot = str(screenshot_data_url or "").strip()
+        if raw_shot.startswith("data:image/") and ";base64," in raw_shot:
+            header, b64 = raw_shot.split(";base64,", 1)
+            ext = ".png" if "png" in header.lower() else ".jpg"
+            try:
+                shot_bytes = base64.b64decode(b64[:8 * 1024 * 1024], validate=False)
+                if shot_bytes:
+                    shot_path = diag_dir / f"scene_{scene_num:03d}_{safe_stage}_{stamp}{ext}"
+                    shot_path.write_bytes(shot_bytes)
+                    saved_files.append(shot_path.name)
+            except Exception:
+                pass
+
+        if dom_summary or reason or page_url:
+            html_path = diag_dir / f"scene_{scene_num:03d}_{safe_stage}_{stamp}.html"
+            meta = (
+                f"<!-- FlowBatch Diagnostic | scene={scene_num:03d} | stage={safe_stage} "
+                f"| url={str(page_url)[:300]} | reason={str(reason)[:500]} -->\n"
+            )
+            html_path.write_text(meta + str(dom_summary or "")[:512_000], encoding="utf-8", errors="replace")
+            saved_files.append(html_path.name)
+
+        if saved_files:
+            self.jobs.log(
+                f"Flow [сцена {scene_num:03d}]: сохранена диагностика ({', '.join(saved_files)}) в flow_diagnostics/."
+            )
+        return {"saved": saved_files, "folder": str(diag_dir)}
 
     @staticmethod
     def _voice_task_key(number: int, language: str) -> str:
@@ -4664,7 +4739,7 @@ def _is_local_origin(origin: str) -> bool:
 
 
 class FlowBatchHandler(BaseHTTPRequestHandler):
-    server_version = "FlowBatchLocal/1.16.3"
+    server_version = "FlowBatchLocal/1.16.4"
 
     @property
     def state(self) -> WebState:
@@ -5159,8 +5234,30 @@ class FlowBatchHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, **result})
                 return
             if parsed.path == "/api/flow/queue":
-                self._read_json()
-                result = self.state.start_flow_queue()
+                data = self._read_json()
+                result = self.state.start_flow_queue(data)
+                self._send_json({"ok": True, **result})
+                return
+            if parsed.path == "/api/flow/log":
+                data = self._read_json()
+                raw_num = data.get("number")
+                result = self.state.log_flow_step(
+                    int(raw_num) if raw_num is not None else None,
+                    str(data.get("stage", "") or ""),
+                    str(data.get("message", "") or ""),
+                )
+                self._send_json({"ok": True, **result})
+                return
+            if parsed.path == "/api/flow/diagnostic":
+                data = self._read_json(max_bytes=12 * 1024 * 1024)
+                result = self.state.save_flow_diagnostic(
+                    int(data.get("number", 0) or 0),
+                    str(data.get("stage", "") or ""),
+                    reason=str(data.get("reason", "") or ""),
+                    screenshot_data_url=str(data.get("screenshot", "") or ""),
+                    dom_summary=str(data.get("html", "") or ""),
+                    page_url=str(data.get("url", "") or ""),
+                )
                 self._send_json({"ok": True, **result})
                 return
             if parsed.path == "/api/flow/stop":

@@ -276,7 +276,7 @@ def test_build_exe_bat_keeps_the_pyinstaller_contract():
 def test_version_1_16_2_everywhere_it_is_shown():
     from flowbatch import __version__
 
-    assert __version__ == "1.16.3"
+    assert __version__ == "1.16.4"
     assert web_server.FlowBatchHandler.server_version == f"FlowBatchLocal/{__version__}"
     html = (ROOT / "webui" / "index.html").read_text(encoding="utf-8")
     assert f"<span>v{__version__}</span>" in html
