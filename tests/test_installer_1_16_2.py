@@ -216,7 +216,7 @@ def test_install_files_copies_code_exe_and_marker(tmp_path, monkeypatch):
     assert (target / "run.py").is_file() and (target / "flowbatch" / "__init__.py").is_file()
     assert not (target / "DATA").exists()
     marker = json.loads((target / launcher.INSTALL_MARKER).read_text(encoding="utf-8"))
-    assert marker == {"version": "1.16.2", "exe": "FlowBatchStudio.exe"}
+    assert marker == {"version": launcher.APP_VERSION, "exe": "FlowBatchStudio.exe"}
 
 
 def test_install_files_in_place_does_not_copy_the_exe_onto_itself(tmp_path, monkeypatch):
@@ -327,7 +327,7 @@ def test_register_uninstall_writes_the_add_remove_programs_entry(tmp_path, monke
     assert calls["created"] == [("HKCU", launcher.UNINSTALL_KEY, 0x20006)]
     values = {name: value for name, _kind, value in calls["set"]}
     assert values["DisplayName"] == "FlowBatch Studio"
-    assert values["DisplayVersion"] == "1.16.2"
+    assert values["DisplayVersion"] == launcher.APP_VERSION
     assert values["UninstallString"] == f'"{exe}" --uninstall'
     assert values["InstallLocation"] == str(tmp_path)
     assert values["NoModify"] == 1 and values["NoRepair"] == 1

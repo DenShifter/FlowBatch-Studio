@@ -415,7 +415,7 @@ def test_release_versions_are_consistent_across_app_extension_and_ui():
 
     manifest = json.loads((PROJECT_ROOT / "chrome_extension" / "manifest.json").read_text(encoding="utf-8"))
     ui = WEB_UI.read_text(encoding="utf-8")
-    assert flowbatch.__version__ == "1.16.2"
+    assert flowbatch.__version__ == "1.16.3"
     assert web_server.FlowBatchHandler.server_version == f"FlowBatchLocal/{flowbatch.__version__}"
     assert f"<span>v{flowbatch.__version__}</span>" in ui
     assert manifest["version"] == "1.16.17"

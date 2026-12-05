@@ -144,7 +144,7 @@ def _pump(wizard):
 
 def test_wizard_window_has_the_product_title(tmp_path, fake_tk):
     _flow, wizard = _make_wizard(tmp_path, lambda result: None)
-    assert "FlowBatch Studio 1.16.2" in wizard.root.title_text
+    assert f"FlowBatch Studio {launcher.APP_VERSION}" in wizard.root.title_text
     assert wizard.flow.page == launcher.PAGE_WELCOME
     assert wizard._pages[launcher.PAGE_WELCOME].packed is True
     assert wizard.back_btn.kwargs["state"] == "disabled"

@@ -159,11 +159,11 @@ def test_render_writes_timeline_csv_from_the_running_sum_and_reports_the_format(
         rows = list(csv.DictReader(handle))
     assert rows[0]["start_seconds"] == "0.000000" and rows[0]["end_seconds"] == "1.600000"
     assert rows[1]["start_seconds"] == "2.600000"  # extension of scene 1 + the unchanged one-second gap
-    assert rows[1]["end_seconds"] == "3.600000"
-    assert float(rows[1]["duration_seconds"]) == pytest.approx(1.0)  # scene 2 keeps its one-second slot
+    assert rows[1]["end_seconds"] == "3.200000"  # Audio-Driven Duration: 0.5 s speech + 0.1 s tail pad = 0.6 s
+    assert float(rows[1]["duration_seconds"]) == pytest.approx(0.6)
     manifest = json.loads((tmp_path / "out" / "render_manifest.json").read_text(encoding="utf-8"))
     assert manifest["narration_audio_format"] == {"sample_rate": 48000, "channels": 2, "codec": "pcm_s16le"}
-    assert result["duration_sec"] == pytest.approx(3.6)
+    assert result["duration_sec"] == pytest.approx(3.2)
 
 
 # ---- 3. voice hold reset when the batch limits change -----------------------------------------

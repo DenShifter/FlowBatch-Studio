@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import threading
+import wave
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from functools import partial
@@ -21,12 +22,20 @@ from .word_align import WordAlignError, align_scene
 LogCallback = Callable[[str], None]
 ProgressCallback = Callable[[str, float], None]
 
+DEFAULT_AUDIO_PAD_TAIL_SEC = 0.10
+DEFAULT_FALLBACK_SCENE_SEC = 3.0
+
 
 class RenderError(RuntimeError):
     pass
 
 
-def build_timeline_plan(scenes: Iterable[SceneSpec], fps: int = 24) -> TimelinePlan:
+def build_timeline_plan(
+    scenes: Iterable[SceneSpec],
+    fps: int = 24,
+    *,
+    default_duration_sec: float | None = None,
+) -> TimelinePlan:
     if fps < 1:
         raise ValueError("Частота кадров должна быть больше нуля.")
     ordered = sorted(scenes, key=lambda item: item.number)
@@ -50,10 +59,17 @@ def build_timeline_plan(scenes: Iterable[SceneSpec], fps: int = 24) -> TimelineP
         else:
             duration = scene.duration_sec
             if duration is None or duration <= 0:
-                raise ValueError(
-                    f"Для сцены {scene.number:03d} нет таймкода конца или длительности. "
-                    "В мастер-промпте укажите, например, «00:00–00:07» или «7 sec»."
-                )
+                if default_duration_sec is not None and default_duration_sec > 0:
+                    duration = float(default_duration_sec)
+                    warnings.append(
+                        f"Для сцены {scene.number:03d} не указан таймкод: применён резервный интервал "
+                        f"{duration:.2f} с (при наличии озвучки длительность будет взята из аудио)."
+                    )
+                else:
+                    raise ValueError(
+                        f"Для сцены {scene.number:03d} нет таймкода конца или длительности. "
+                        "В мастер-промпте укажите, например, «00:00–00:07» или «7 sec»."
+                    )
             end_frame = start_frame + round(duration * fps)
 
         if start_frame < 0 or end_frame < start_frame:
@@ -144,20 +160,29 @@ def _retime_plan_for_audio(
     plan: TimelinePlan,
     audio_durations: dict[int, float],
     *,
-    tail_pad_sec: float = 0.10,
+    tail_pad_sec: float = DEFAULT_AUDIO_PAD_TAIL_SEC,
+    transition_overlap_sec: float = 0.0,
+    has_outro: bool = False,
+    fit_shorter: bool = True,
     max_fit_ratio: float = 2.0,
     sources: dict[int, str] | None = None,
     oversized: list[dict] | None = None,
 ) -> tuple[TimelinePlan, list[dict[str, float | int]]]:
-    """Extend scenes whose narration exceeds their preliminary timing, shifting later scenes.
+    """Synchronize scene visual durations with actual measured audio durations (Audio-Driven Duration).
 
-    The master file is not modified. Shorter narration keeps the original visual duration;
-    longer narration gets a small tail pad so the final AAC packet is not clipped.
+    When ``fit_shorter`` is True (default), each scene with measured audio gets exact frame length
+    ``real_duration = audio_duration + tail_pad_sec`` (plus ``transition_overlap_sec`` when an overlapping
+    ``xfade`` transition eats frames from the outgoing clip's end) — shorter speech trims trailing dead air,
+    and longer speech extends the scene so nothing is cut off.
+    Scenes without measured audio keep their parsed script timing (fallback).
     """
+    pad_tail = max(0.0, float(tail_pad_sec))
+    overlap_frames = max(0, round(max(0.0, float(transition_overlap_sec)) * plan.fps))
     shift_frames = 0
     scheduled: list[ScheduledScene] = []
     adjustments: list[dict[str, float | int]] = []
-    for item in plan.scheduled:
+    count = len(plan.scheduled)
+    for index, item in enumerate(plan.scheduled):
         scene_number = item.scene.number
         original_duration = item.frames / plan.fps
         audio_duration = audio_durations.get(scene_number, 0.0)
@@ -171,15 +196,23 @@ def _retime_plan_for_audio(
                 "audio_sec": round(audio_duration, 2),
                 "timing_sec": round(original_duration, 2),
             })
+        has_outgoing_overlap = overlap_frames > 0 and (index < count - 1 or has_outro)
+        extra_overlap = overlap_frames if has_outgoing_overlap else 0
         target_frames = item.frames
-        if audio_duration > original_duration:
-            target_frames = max(
-                item.frames,
-                math.ceil((audio_duration + max(0.0, tail_pad_sec)) * plan.fps - 1e-9),
-            )
-        extension_frames = target_frames - item.frames
+        if audio_duration > 0:
+            real_duration = audio_duration + pad_tail
+            audio_frames = max(1, math.ceil(real_duration * plan.fps - 1e-9)) + extra_overlap
+            if fit_shorter:
+                target_frames = audio_frames
+            elif audio_duration > original_duration or extra_overlap > 0:
+                target_frames = max(item.frames + extra_overlap, audio_frames)
+        elif extra_overlap > 0:
+            target_frames = item.frames + extra_overlap
+        # Under overlapping xfade, the next clip starts `overlap_frames` earlier on the assembled timeline,
+        # while its own clip still holds `target_frames` so `acrossfade` / `xfade` never clip speech.
+        delta_frames = target_frames - extra_overlap - item.frames
         new_start_frame = item.start_frame + shift_frames
-        new_end_frame = new_start_frame + target_frames
+        new_end_frame = new_start_frame + (target_frames - extra_overlap)
         new_start_sec = new_start_frame / plan.fps
         new_end_sec = new_end_frame / plan.fps
         scheduled.append(
@@ -192,7 +225,7 @@ def _retime_plan_for_audio(
                 end_sec=new_end_sec,
             )
         )
-        if extension_frames:
+        if target_frames != item.frames or new_start_frame != item.start_frame:
             adjustments.append({
                 "number": scene_number,
                 "master_start_sec": item.start_sec,
@@ -202,15 +235,16 @@ def _retime_plan_for_audio(
                 "render_start_sec": new_start_sec,
                 "render_end_sec": new_end_sec,
                 "render_duration_sec": target_frames / plan.fps,
-                "added_sec": extension_frames / plan.fps,
+                "timeline_span_sec": (target_frames - extra_overlap) / plan.fps,
+                "added_sec": (target_frames - item.frames) / plan.fps,
             })
-        shift_frames += extension_frames
+        shift_frames += delta_frames
     if not adjustments:
         return plan, adjustments
     return (
         TimelinePlan(
             scheduled=scheduled,
-            total_frames=plan.total_frames + shift_frames,
+            total_frames=max(1, plan.total_frames + shift_frames),
             fps=plan.fps,
             warnings=list(plan.warnings),
         ),
@@ -238,11 +272,40 @@ def _find_ffprobe(ffmpeg: str | Path) -> str | None:
     return shutil.which(name) or shutil.which("ffprobe")
 
 
+def _probe_audio_python_fallback(audio_path: Path) -> float | None:
+    """Pure-Python / library fallback for measuring audio duration when ffprobe and ffmpeg headers fail."""
+    if not audio_path.is_file():
+        return None
+    try:
+        if audio_path.stat().st_size == 0:
+            return None
+    except OSError:
+        return None
+    try:
+        with wave.open(str(audio_path), "rb") as handle:
+            rate = handle.getframerate()
+            frames = handle.getnframes()
+            if rate > 0 and frames > 0:
+                return frames / rate
+    except Exception:  # noqa: BLE001 - not a standard PCM WAV, try soundfile next
+        pass
+    try:
+        import soundfile as sf  # type: ignore[import-not-found]
+
+        info = sf.info(str(audio_path))
+        if info.samplerate > 0 and info.frames > 0:
+            return float(info.frames) / float(info.samplerate)
+    except Exception:  # noqa: BLE001 - optional dependency or unsupported codec
+        pass
+    return None
+
+
 def _probe_audio_duration(ffmpeg: str | Path, audio_file: str | Path) -> float:
-    """Read an audio file's duration with ffprobe, falling back to FFmpeg's input header."""
+    """Read an audio file's exact duration with ffprobe, falling back to wave/soundfile or FFmpeg's input header."""
     audio_path = Path(audio_file)
+    duration = 0.0
     probe = _find_ffprobe(ffmpeg)
-    output = ""
+    probe_error: Exception | None = None
     if probe:
         try:
             output = run_command(
@@ -252,24 +315,32 @@ def _probe_audio_duration(ffmpeg: str | Path, audio_file: str | Path) -> float:
                 ],
                 timeout=20,
             )
-        except FFmpegError as exc:
-            raise RenderError(f"Не удалось определить длительность аудио {audio_path.name}: {exc}") from exc
-        try:
             duration = float(output.strip().splitlines()[-1])
-        except (ValueError, IndexError):
+        except (FFmpegError, ValueError, IndexError) as exc:
+            probe_error = exc
             duration = 0.0
-    else:
+
+    if not math.isfinite(duration) or duration <= 0:
+        fallback_dur = _probe_audio_python_fallback(audio_path)
+        if fallback_dur is not None and math.isfinite(fallback_dur) and fallback_dur > 0:
+            return fallback_dur
+
+    if not math.isfinite(duration) or duration <= 0:
         try:
             output = run_command([str(ffmpeg), "-hide_banner", "-i", str(audio_path)], timeout=20)
         except FFmpegError as exc:
             output = str(exc)
         match = re.search(r"Duration:\s*(\d{1,2}):(\d{2}):(\d{2}(?:\.\d+)?)", output)
-        if not match:
+        if match:
+            hours, minutes, seconds = match.groups()
+            duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+        elif probe_error is not None:
+            raise RenderError(f"Не удалось определить длительность аудио {audio_path.name}: {probe_error}") from probe_error
+        else:
             raise RenderError(
                 f"Не удалось определить длительность аудио {audio_path.name}; проверьте файл и доступность ffprobe."
             )
-        hours, minutes, seconds = match.groups()
-        duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
     if not math.isfinite(duration) or duration <= 0:
         raise RenderError(f"Аудиофайл {audio_path.name} пустой или имеет некорректную длительность.")
     return duration
@@ -815,6 +886,47 @@ def merge_audio_files(
     return output_file
 
 
+def _build_xfade_filter_graph(
+    clip_frames: list[int],
+    fps: int,
+    overlap_frames: int,
+    *,
+    include_audio: bool,
+) -> tuple[str, str, str | None]:
+    """Build an FFmpeg filter_complex graph that joins clips with `xfade` (and `acrossfade` for audio).
+
+    Offsets are computed in exact integer frames (`offset_frames / fps`) so no cumulative drift occurs
+    across tens or hundreds of scenes.
+    """
+    if len(clip_frames) < 2:
+        raise ValueError("xfade requires at least two clips.")
+    fade_sec = overlap_frames / fps
+    parts: list[str] = []
+    running_frames = clip_frames[0]
+    prev_v = "[0:v:0]"
+    for idx in range(1, len(clip_frames)):
+        offset_frames = max(0, running_frames - overlap_frames)
+        offset_sec = offset_frames / fps
+        out_v = "[vout]" if idx == len(clip_frames) - 1 else f"[vx{idx}]"
+        parts.append(
+            f"{prev_v}[{idx}:v:0]xfade=transition=fade:duration={fade_sec:.6f}:offset={offset_sec:.6f}{out_v}"
+        )
+        running_frames = offset_frames + clip_frames[idx]
+        prev_v = out_v
+
+    if not include_audio:
+        return ";".join(parts), "[vout]", None
+
+    prev_a = "[0:a:0]"
+    for idx in range(1, len(clip_frames)):
+        out_a = "[aout]" if idx == len(clip_frames) - 1 else f"[ax{idx}]"
+        parts.append(
+            f"{prev_a}[{idx}:a:0]acrossfade=d={fade_sec:.6f}:c1=tri:c2=tri{out_a}"
+        )
+        prev_a = out_a
+    return ";".join(parts), "[vout]", "[aout]"
+
+
 def _write_concat_file(list_path: Path, segments: list[Path], output_dir: Path) -> None:
     lines: list[str] = []
     for segment in segments:
@@ -869,8 +981,12 @@ def render_project(
     loudnorm_enabled: bool = True,
     music_dir: str | Path | None = None,
     music_cache_dir: str | Path | None = None,
+    audio_pad_tail_sec: float = DEFAULT_AUDIO_PAD_TAIL_SEC,
+    fallback_scene_duration_sec: float | None = DEFAULT_FALLBACK_SCENE_SEC,
+    audio_driven_duration: bool = True,
+    transition_mode: str = "fade",
 ) -> dict[str, Path | float | int | list[str] | dict | None]:
-    """Create scene clips, automatically extend preliminary timings for narration, and assemble MP4.
+    """Create scene clips synchronized to real per-scene audio durations (with script fallback) and assemble MP4.
 
     Intermediate files (scene clips, per-scene subtitles, concat list, joined narration) go to `work_dir`
     when it is given, so they can live on a disk with more free space. Deliverables stay in `output_dir`.
@@ -878,10 +994,17 @@ def render_project(
     try:
         threads = int(threads)
         video_encoder_args(encoder)
+        audio_pad_tail_sec = float(audio_pad_tail_sec)
+        transition_sec = float(transition_sec or 0.0)
     except (TypeError, ValueError) as exc:
         raise RenderError("Параметры кодировщика или числа потоков некорректны.") from exc
     if threads < 1 or threads > 32:
         raise RenderError("Число потоков FFmpeg должно быть от 1 до 32.")
+    if not math.isfinite(audio_pad_tail_sec) or not (0.0 <= audio_pad_tail_sec <= 2.0):
+        raise RenderError("Хвостовой отступ аудио (audio_pad_tail_sec) должен быть от 0 до 2 секунд.")
+    transition_mode = str(transition_mode or "fade").strip().lower()
+    if transition_mode not in {"fade", "xfade"}:
+        raise RenderError("Неизвестный режим переходов (transition_mode): допустимы 'fade' или 'xfade'.")
     framing_preset = validate_framing_preset(framing_preset)
     hook_duration_sec = max(0.0, float(hook_duration_sec or 0))
     hook_max_scene_sec = max(0.0, float(hook_max_scene_sec or 0))
@@ -892,7 +1015,9 @@ def render_project(
     scene_dir = work / "scene_clips"
     scene_dir.mkdir(parents=True, exist_ok=True)
 
-    plan = build_timeline_plan(scenes, fps)
+    # Untimed script scenes use fallback_scene_duration_sec (default 3.0 s) before audio retiming,
+    # so missing/empty audio or scripts without timecodes still render cleanly instead of aborting.
+    plan = build_timeline_plan(scenes, fps, default_duration_sec=fallback_scene_duration_sec)
     missing = [scene.scene.number for scene in plan.scheduled if not scene.scene.image_path or not scene.scene.image_path.is_file()]
     if missing:
         raise RenderError("Не найдены фотографии сцен: " + ", ".join(f"{number:03d}" for number in missing))
@@ -900,7 +1025,9 @@ def render_project(
     total_sec = master_total_sec
     if master_total_sec <= 0:
         raise RenderError("Общая длительность проекта равна нулю.")
-    audio_list = sorted((Path(item) for item in (audio_files or []) if Path(item).is_file()), key=_audio_number)
+    raw_audio_paths = [Path(item) for item in (audio_files or [])]
+    missing_audio_inputs = [path for path in raw_audio_paths if not path.is_file()]
+    audio_list = sorted((path for path in raw_audio_paths if path.is_file()), key=_audio_number)
     audio_candidates: dict[int, list[Path]] = {}
     unnumbered_audio: list[Path] = []
     for audio_path in audio_list:
@@ -920,22 +1047,35 @@ def render_project(
         )
     audio_by_scene = {number: paths[0] for number, paths in audio_candidates.items()}
     per_scene_audio = bool(audio_by_scene)
-    narrated_numbers = [item.scene.number for item in plan.scheduled if item.scene.narration.strip()]
-    if narrated_numbers and not audio_list:
-        raise RenderError(
-            "В сценах есть текст озвучки, но аудиофайлы не найдены. "
-            "Сначала завершите создание TTS; рендер не будет подменять отсутствующую озвучку тишиной."
-        )
-    if per_scene_audio:
-        missing_audio = [number for number in narrated_numbers if number not in audio_by_scene]
-        if missing_audio:
-            raise RenderError(
-                "Неполный набор озвучки: нет аудиофайлов для сцен "
-                + ", ".join(f"{number:03d}" for number in missing_audio)
-                + ". Рендер остановлен, чтобы не получить тишину в середине видео."
-            )
     planned_numbers = {item.scene.number for item in plan.scheduled}
     render_warnings = list(plan.warnings)
+    for missing_path in missing_audio_inputs:
+        msg = f"Аудиофайл «{missing_path.name}» не найден на диске — для сцены применён резервный тайминг."
+        render_warnings.append(msg)
+        if log:
+            log("Предупреждение: " + msg)
+    narrated_numbers = [item.scene.number for item in plan.scheduled if item.scene.narration.strip()]
+    if narrated_numbers and not audio_list:
+        msg = (
+            "В сценах есть текст озвучки, но аудиофайлы отсутствуют: "
+            "применён резервный тайминг сценария ("
+            + ", ".join(f"{number:03d}" for number in narrated_numbers)
+            + ")."
+        )
+        render_warnings.append(msg)
+        if log:
+            log("Предупреждение: " + msg)
+    elif per_scene_audio:
+        missing_audio = [number for number in narrated_numbers if number not in audio_by_scene]
+        if missing_audio:
+            msg = (
+                "Не найдены аудиофайлы для сцен "
+                + ", ".join(f"{number:03d}" for number in missing_audio)
+                + " — для них использована длительность из сценария (без падения батча)."
+            )
+            render_warnings.append(msg)
+            if log:
+                log("Предупреждение: " + msg)
     shorts_mode = aspect_ratio == "9:16"  # 1.15.48: vertical Shorts have no end card
     outro_path: Path | None = None
     outro_frames = 0
@@ -946,6 +1086,8 @@ def render_project(
         elif float(outro_duration_sec or 0) > 0:
             outro_path = requested_outro
             outro_frames = max(1, round(float(outro_duration_sec) * fps))
+    use_xfade = transition_mode == "xfade" and transition_sec > 0 and (len(plan.scheduled) > 1 or outro_path is not None)
+    transition_overlap_sec = max(0.0, transition_sec) if use_xfade else 0.0
     audio_duration_by_scene: dict[int, float] = {}
     normalized_audio_by_scene: dict[int, Path] = {}  # 1.15.51
     timing_audio_duration_by_scene: dict[int, float] = {}
@@ -983,10 +1125,28 @@ def render_project(
             number = scheduled.scene.number
             audio_path = audio_by_scene.get(number)
             if audio_path is None:
+                fallback_dur = scheduled.frames / fps
+                if log:
+                    log(
+                        f"Сцена {number:03d}: аудиофайл отсутствует — используется тайминг сценария "
+                        f"({fallback_dur:.2f} с)."
+                    )
                 continue
             if progress:
                 progress(f"Анализ озвучки: сцена {analysis_index + 1} из {analysis_total}", analysis_index / analysis_total)
-            audio_duration = _probe_audio_duration(ffmpeg, audio_path)
+            try:
+                audio_duration = _probe_audio_duration(ffmpeg, audio_path)
+            except RenderError as exc:
+                fallback_dur = scheduled.frames / fps
+                audio_by_scene.pop(number, None)
+                warning_msg = (
+                    f"Сцена {number:03d}: не удалось прочитать аудио «{audio_path.name}» ({exc}) — "
+                    f"применён резервный тайминг сценария ({fallback_dur:.2f} с)."
+                )
+                render_warnings.append(warning_msg)
+                if log:
+                    log("Предупреждение: " + warning_msg)
+                continue
             audio_duration_by_scene[number] = audio_duration
             timing_audio_duration_by_scene[number] = audio_duration
             timing_source_by_scene[number] = audio_path.name
@@ -1016,7 +1176,16 @@ def render_project(
             number, _ = _audio_number(reference_path)
             if number >= 1_000_000 or number not in planned_numbers:
                 continue
-            reference_duration = _probe_audio_duration(ffmpeg, reference_path)
+            try:
+                reference_duration = _probe_audio_duration(ffmpeg, reference_path)
+            except RenderError as exc:
+                warning_msg = (
+                    f"Сцена {number:03d}: эталонное аудио «{reference_path.name}» не прочитано ({exc}) — пропущено."
+                )
+                render_warnings.append(warning_msg)
+                if log:
+                    log("Предупреждение: " + warning_msg)
+                continue
             if reference_duration > timing_audio_duration_by_scene.get(number, 0.0):
                 timing_source_by_scene[number] = reference_path.name
             timing_audio_duration_by_scene[number] = max(
@@ -1024,7 +1193,14 @@ def render_project(
             )
         oversized_scenes: list[dict] = []
         plan, retimed_scenes = _retime_plan_for_audio(
-            plan, timing_audio_duration_by_scene, sources=timing_source_by_scene, oversized=oversized_scenes
+            plan,
+            timing_audio_duration_by_scene,
+            tail_pad_sec=audio_pad_tail_sec,
+            transition_overlap_sec=transition_overlap_sec,
+            has_outro=outro_path is not None,
+            fit_shorter=bool(audio_driven_duration),
+            sources=timing_source_by_scene,
+            oversized=oversized_scenes,
         )
         for item in oversized_scenes:
             file_text = f" (файл «{item['file']}»)" if item["file"] else ""
@@ -1036,21 +1212,23 @@ def render_project(
             render_warnings.append(message)
         total_sec = plan.duration_sec
         if retimed_scenes:
-            added_total = total_sec - master_total_sec
+            delta_total = total_sec - master_total_sec
+            sign = "+" if delta_total >= 0 else ""
             numbers_text = ", ".join(f"{int(item['number']):03d}" for item in retimed_scenes)
             render_warnings.append(
-                f"По фактической длительности аудио автоматически удлинены сцены {numbers_text}; "
-                f"таймлайн увеличен на {added_total:.2f} с. Исходный мастер-файл не изменён."
+                f"По реальной длительности аудио синхронизированы сцены {numbers_text}; "
+                f"итоговый таймлайн: {master_total_sec:.2f} → {total_sec:.2f} с ({sign}{delta_total:.2f} с). "
+                "Исходный мастер-файл не изменён."
             )
             if log:
                 log(
-                    f"Автоматически подгоняю таймлайн под речь: {len(retimed_scenes)} сцен, "
-                    f"{master_total_sec:.2f} → {total_sec:.2f} с; мастер-файл остаётся без изменений."
+                    f"Синхронизация по реальной длине аудио (pad_tail={audio_pad_tail_sec:.2f} с): "
+                    f"обновлено {len(retimed_scenes)} сцен, {master_total_sec:.2f} → {total_sec:.2f} с ({sign}{delta_total:.2f} с)."
                 )
                 for item in retimed_scenes:
                     log(
                         f"Сцена {int(item['number']):03d}: "
-                        f"опорная речь {item['timing_reference_duration_sec']:.2f} с, "
+                        f"аудио {item['timing_reference_duration_sec']:.2f} с, "
                         f"визуальный интервал {item['master_duration_sec']:.2f} → "
                         f"{item['render_duration_sec']:.2f} с."
                     )
@@ -1061,11 +1239,24 @@ def render_project(
             source_audio = audio_by_scene.get(number)
             if source_audio is None:
                 continue
-            normalized = _normalize_audio_file(
-                ffmpeg, source_audio, normalized_dir / f"{number:03d}.wav",
-                duration=item.frames / plan.fps, cwd=work, cancel_event=cancel_event, threads=threads,
-            )
-            normalized_audio_by_scene[number] = normalized
+            try:
+                normalized = _normalize_audio_file(
+                    ffmpeg, source_audio, normalized_dir / f"{number:03d}.wav",
+                    duration=item.frames / plan.fps, cwd=work, cancel_event=cancel_event, threads=threads,
+                )
+                normalized_audio_by_scene[number] = normalized
+            except (RenderError, FFmpegError) as exc:
+                audio_by_scene.pop(number, None)
+                warning_msg = (
+                    f"Сцена {number:03d}: не удалось нормализовать аудио «{source_audio.name}» ({exc}) — "
+                    f"сцена отрендерена с тишиной ({item.frames / plan.fps:.2f} с)."
+                )
+                render_warnings.append(warning_msg)
+                if log:
+                    log("Предупреждение: " + warning_msg)
+        if not normalized_audio_by_scene:
+            per_scene_audio = False
+            audio_list = []
         if word_align_failed:
             first_message = next(iter(word_align_failed.values()))
             render_warnings.append(
@@ -1233,7 +1424,7 @@ def render_project(
                 zoom_in=True,
                 encoder=encoder,
                 threads=piece_threads,
-                transition_sec=transition_sec,
+                transition_sec=0.0 if use_xfade else transition_sec,
                 is_first=index == 0 and scheduled.start_frame == 0,
                 is_last=index == clip_count - 1 and outro_path is None,
                 framing_preset=framing_preset,
@@ -1272,7 +1463,7 @@ def render_project(
         workers=workers,
         base=0.0,
         weight=scene_render_weight,
-        total_frames=plan.total_frames + outro_frames,
+        total_frames=sum(piece.frames for piece in pieces),
         progress=progress,
         log=log,
         cancel_event=cancel_event,
@@ -1283,27 +1474,60 @@ def render_project(
 
     concat_file = work / "concat_list.txt"
     timeline_video_path = work / "timeline_with_subtitles.mp4"
-    _write_concat_file(concat_file, segments, work)
+    overlap_frames = max(0, round(transition_overlap_sec * fps))
     concat_start = scene_render_weight
-    if progress:
-        progress("Склеиваю сценовые клипы", concat_start)
-    if log:
-        log("Склеиваю клипы сцен (зум, переходы и субтитры уже вшиты в каждый клип)…")
-    concat_args = ["-f", "concat", "-safe", "0", "-i", str(concat_file), "-map", "0:v:0"]
-    if per_scene_audio:
-        concat_args.extend(["-map", "0:a:0", "-c", "copy"])
+    if use_xfade and len(pieces) >= 2 and overlap_frames > 0:
+        if progress:
+            progress("Склеиваю сценовые клипы (xfade)", concat_start)
+        if log:
+            log(f"Плавное сведение сцен (xfade={overlap_frames / fps:.2f} с, без обрезки речи)…")
+        filter_graph, v_out, a_out = _build_xfade_filter_graph(
+            [piece.frames for piece in pieces], fps, overlap_frames, include_audio=per_scene_audio
+        )
+        xfade_args: list[str] = []
+        for segment in segments:
+            xfade_args.extend(["-i", str(segment)])
+        xfade_args.extend(["-filter_complex", filter_graph, "-map", v_out])
+        if per_scene_audio and a_out:
+            xfade_args.extend(["-map", a_out, "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"])
+        else:
+            xfade_args.append("-an")
+        xfade_args.extend([
+            "-r", str(fps),
+            *_video_encoder_output_args(encoder, threads),
+            "-movflags", "+faststart",
+            str(timeline_video_path),
+        ])
+        _run_ffmpeg(
+            ffmpeg,
+            xfade_args,
+            cwd=work,
+            log=log,
+            progress=_progress_adapter(progress, "Склейка сцен (xfade)", concat_start, concat_weight),
+            duration=total_sec,
+            cancel_event=cancel_event,
+        )
     else:
-        concat_args.extend(["-an", "-c", "copy"])
-    concat_args.extend(["-movflags", "+faststart", str(timeline_video_path)])
-    _run_ffmpeg(
-        ffmpeg,
-        concat_args,
-        cwd=work,
-        log=log,
-        progress=_progress_adapter(progress, "Склейка сцен", concat_start, concat_weight),
-        duration=total_sec,
-        cancel_event=cancel_event,
-    )
+        _write_concat_file(concat_file, segments, work)
+        if progress:
+            progress("Склеиваю сценовые клипы", concat_start)
+        if log:
+            log("Склеиваю клипы сцен (зум, переходы и субтитры уже вшиты в каждый клип)…")
+        concat_args = ["-f", "concat", "-safe", "0", "-i", str(concat_file), "-map", "0:v:0"]
+        if per_scene_audio:
+            concat_args.extend(["-map", "0:a:0", "-c", "copy"])
+        else:
+            concat_args.extend(["-an", "-c", "copy"])
+        concat_args.extend(["-movflags", "+faststart", str(timeline_video_path)])
+        _run_ffmpeg(
+            ffmpeg,
+            concat_args,
+            cwd=work,
+            log=log,
+            progress=_progress_adapter(progress, "Склейка сцен", concat_start, concat_weight),
+            duration=total_sec,
+            cancel_event=cancel_event,
+        )
     concat_end = concat_start + concat_weight
     if progress:
         progress("Сценовые клипы склеены", concat_end)
@@ -1459,6 +1683,8 @@ def render_project(
             "proportional_scenes": sorted(speech_failed_scenes),
         },
         "master_duration_seconds": master_total_sec,
+        "audio_pad_tail_seconds": audio_pad_tail_sec,
+        "audio_driven_duration": bool(audio_driven_duration),
         "timeline_adjusted_to_audio": bool(retimed_scenes),
         "retimed_scenes": retimed_scenes,
         "subtitles_ass": str(ass_path),
@@ -1497,7 +1723,7 @@ def render_project(
         "scene_count": len(plan.scheduled),
         "warnings": render_warnings,
         "note": (
-            "Звук каждой сцены и субтитры встроены в её клип до склейки; при более длинной речи сцена автоматически удлинена, исходный мастер-файл не менялся."
+            "Длительность сцен и анимации синхронизирована по реальной длине аудио (с резервом по сценарию); звук и субтитры встроены в клипы сцен до склейки."
             if per_scene_audio else
             "Эффекты и субтитры запечены в final_video.mp4; отдельные клипы оставлены в scene_clips."
         ),

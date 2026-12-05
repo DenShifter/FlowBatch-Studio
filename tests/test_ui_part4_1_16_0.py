@@ -108,7 +108,8 @@ def test_montage_controls_sit_in_the_right_tab_and_assembly_in_the_sticky_column
         "framingPreset": "frame", "hookEnabled": "frame", "aspectRatio": "frame", "autoShorts": "frame", "zoomRange": "frame",
         "bgMusicEnabled": "music", "bgMusicPreset": "music", "bgMusicTrack": "music", "bgMusicVolume": "music",
         "duckingEnabled": "music", "loudnormEnabled": "music", "bgMusicFile": "music", "bgMusicPreview": "music",
-        "outroFile": "video", "outroDuration": "video", "transitionRange": "video", "resolution": "video",
+        "outroFile": "video", "outroDuration": "video", "transitionRange": "video",
+        "transitionMode": "video", "audioPadTailRange": "video", "resolution": "video",
         "fps": "video", "renderEncoder": "video", "renderThreads": "video",
     }
     for element_id, pane in expected_pane.items():

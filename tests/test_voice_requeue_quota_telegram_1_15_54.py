@@ -388,9 +388,11 @@ def test_quota_alert_falls_back_to_text_when_no_picture_can_be_made(tmp_path, mo
 
 
 def test_home_page_names_the_voice_engine_in_use():
+    from flowbatch import __version__
+
     html = (ROOT / "webui" / "index.html").read_text(encoding="utf-8")
     assert "Голос · Chatterbox (ПК)" in html
     assert "Chatterbox озвучит сцены на видеокарте" in html
     assert "function applyVoiceEngineLabels(engine)" in html
     assert "applyVoiceEngineLabels(p.voice_engine)" in html
-    assert "<span>v1.16.2</span>" in html
+    assert f"<span>v{__version__}</span>" in html

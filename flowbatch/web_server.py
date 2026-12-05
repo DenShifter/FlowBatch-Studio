@@ -41,7 +41,13 @@ from .browser import capcut_upload, default_profile_dir, start_sign_in_window
 from .error_journal import ErrorJournal
 from .ffmpeg import FFmpegError, VIDEO_ENCODERS, check_ffmpeg, find_ffmpeg, validate_video_encoder
 from .prompt_parser import decode_master_text, extract_docx_text, load_master_prompt
-from .renderer import RenderError, build_timeline_plan, render_project
+from .renderer import (
+    DEFAULT_AUDIO_PAD_TAIL_SEC,
+    DEFAULT_FALLBACK_SCENE_SEC,
+    RenderError,
+    build_timeline_plan,
+    render_project,
+)
 from .models import (
     BG_MUSIC_PRESET_LABELS, SHORTS_FPS, SHORTS_HEIGHT, SHORTS_WIDTH,
     validate_aspect_ratio, validate_bg_music_options, validate_framing_preset, validate_shorts_options,
@@ -4368,7 +4374,10 @@ class WebState:
             if encoder not in VIDEO_ENCODERS:
                 raise ValueError("Выберите CPU libx264, NVIDIA NVENC, Intel QSV или AMD AMF.")
             render_languages = self._render_languages(options)
-            timeline_plan = build_timeline_plan(scenes, fps)
+            all_audio = find_audio_files(assets)
+            timeline_plan = build_timeline_plan(
+                scenes, fps, default_duration_sec=DEFAULT_FALLBACK_SCENE_SEC
+            )
             image_files = find_images(assets)
             match_scene_images_from_paths(scenes, image_files)
             missing_images = [
@@ -4390,7 +4399,6 @@ class WebState:
                     diagnostics += " Допустимые форматы: PNG, JPG/JPEG, WebP, AVIF, HEIC, BMP, GIF, TIFF."
                 raise ValueError("Не найдены фото сцен: " + ", ".join(missing_images) + ". " + diagnostics)
 
-            all_audio = find_audio_files(assets)
             match_scene_audio_from_paths(scenes, all_audio)
             active_voice_scenes = [item.scene for item in timeline_plan.scheduled if item.scene.narration.strip()]
             # Only English: the original single-video path (also accepts untagged legacy audio files).
@@ -4458,10 +4466,22 @@ class WebState:
                 hook_duration = float(options.get("hook_duration_sec", 0) or 0)
                 hook_max_scene = float(options.get("hook_max_scene_sec", 3.5) or 3.5)
                 outro_duration = float(options.get("outro_duration_sec", 11.0) or 11.0)
+                raw_pad_tail = options.get("audio_pad_tail_sec", DEFAULT_AUDIO_PAD_TAIL_SEC)
+                audio_pad_tail = float(DEFAULT_AUDIO_PAD_TAIL_SEC if raw_pad_tail is None else raw_pad_tail)
             except (TypeError, ValueError) as exc:
-                raise ValueError("Длительности хука и заставки должны быть числами.") from exc
+                raise ValueError("Длительности хука, заставки и отступа аудио должны быть числами.") from exc
             if not (0 <= hook_duration <= 300) or not (0.5 <= hook_max_scene <= 10) or not (0 <= outro_duration <= 60):
                 raise ValueError("Хук: 0–300 с; сцена в хуке: 0.5–10 с; заставка: 0–60 с.")
+            if not (0.0 <= audio_pad_tail <= 2.0):
+                raise ValueError("Хвостовой отступ аудио (audio_pad_tail_sec): от 0 до 2 секунд.")
+            raw_audio_driven = options.get("audio_driven_duration", True)
+            audio_driven = (
+                raw_audio_driven.strip().lower() not in {"0", "false", "no", "off"}
+                if isinstance(raw_audio_driven, str) else bool(raw_audio_driven)
+            )
+            raw_transition_mode = str(options.get("transition_mode") or "fade").strip().lower()
+            if raw_transition_mode not in {"fade", "xfade"}:
+                raise ValueError("Режим переходов (transition_mode): выберите 'fade' или 'xfade'.")
             try:
                 framing_preset = validate_framing_preset(options.get("framing_preset") or "standard")
             except ValueError as exc:
@@ -4476,6 +4496,9 @@ class WebState:
                 "fps": fps,
                 "zoom": float(options.get("zoom", 0.08)),
                 "transition_sec": float(options.get("transition_sec", 0.4)),
+                "transition_mode": raw_transition_mode,
+                "audio_pad_tail_sec": audio_pad_tail,
+                "audio_driven_duration": audio_driven,
                 "encoder": encoder,
                 "threads": threads,
                 "hook_duration_sec": hook_duration,
@@ -4641,7 +4664,7 @@ def _is_local_origin(origin: str) -> bool:
 
 
 class FlowBatchHandler(BaseHTTPRequestHandler):
-    server_version = "FlowBatchLocal/1.16.2"
+    server_version = "FlowBatchLocal/1.16.3"
 
     @property
     def state(self) -> WebState:
