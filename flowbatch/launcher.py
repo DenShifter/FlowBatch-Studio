@@ -63,7 +63,7 @@ BUNDLE_ITEMS: tuple[str, ...] = (
     "run.py", "flowbatch", "webui", "chrome_extension", "assets", "requirements.txt", "requirements-local-tts.txt",
 )
 BUNDLE_REQUIRED: tuple[str, ...] = ("run.py", "flowbatch")
-APP_VERSION = "1.16.5"
+APP_VERSION = "1.16.6"
 INSTALLED_EXE = "FlowBatchStudio.exe"       # name of the exe inside the installed folder
 INSTALL_MARKER = ".flowbatch_installed"     # written by the installer; uninstall deletes only folders that have it
 LOCAL_INSTALL_DIR = "FlowBatchStudio"

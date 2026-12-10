@@ -226,7 +226,7 @@ async function captureFlowImage(result, sender) {
   const number = Number(result?.number);
   const width = Number(result?.width);
   const height = Number(result?.height);
-  if (!Number.isInteger(number) || number < 1 || number > 999999 || width < 256 || height < 256) {
+  if (!Number.isInteger(number) || number < 0 || number > 999999 || width < 256 || height < 256) {
     throw new Error("Не найдено новое видимое полноразмерное изображение сцены Flow.");
   }
 
@@ -593,6 +593,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     if (message.type === "FLOW_NEXT") {
       return localApi("/api/flow/next");
+    }
+    if (message.type === "FLOW_GET_REFERENCE") {
+      return localApi("/api/flow/reference");
     }
     if (message.type === "FLOW_STATUS") {
       return localApi("/api/flow/status");

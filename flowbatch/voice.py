@@ -66,7 +66,9 @@ _ITALIC_PAREN_RE = re.compile(r"\(\s*[*_]+[^()]{1,200}?[*_]+\s*\)")
 _STAGE_REMARK_PAREN_RE = re.compile(
     r"\(\s*(?:пауз[аы]|вдох|выдох|тихо|громко|ш[её]пот\w*|медленно|быстро|торжественно|драматично|"
     r"улыбаясь|вздыхает|смех|кашель|музыка\b|sfx\b|fx\b|pause\b|beat\b|whisper\w*|sigh\w*|laugh\w*|"
-    r"лат\.|англ\.|греч\.|фр\.|нем\.|ит\.|исп\.|прим\.)[^()]{0,160}\)",
+    r"fluister\w*|zucht\w*|rustig|langzaam|plechtig|pauze\b|"
+    r"fl[uü]ster\w*|seufz\w*|leise|langsam|feierlich|dramatisch|"
+    r"лат\.|англ\.|греч\.|фр\.|нем\.|ит\.|исп\.|нидерл\.|голл\.|прим\.|lat\.|lit\.|note\b)[^()]{0,160}\)",
     re.I,
 )
 _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")

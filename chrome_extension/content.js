@@ -993,6 +993,259 @@
     }
   }
 
+  // ---- Google Flow Character Reference Lock (v1.16.6) ----
+  let cachedReferencePayload = null;
+
+  async function fetchReferenceFile(expectedSha) {
+    if (cachedReferencePayload && expectedSha && cachedReferencePayload.sha256 === expectedSha && cachedReferencePayload.file) {
+      return cachedReferencePayload;
+    }
+    const payload = await send("FLOW_GET_REFERENCE");
+    if (!payload || !payload.ready || !payload.data_base64) {
+      throw new Error("Референс персонажа не найден в FlowBatch Studio.");
+    }
+    const binary = atob(String(payload.data_base64).replace(/[\r\n]/g, ""));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    const mime = String(payload.mime || "image/png");
+    const filename = String(payload.filename || "flow_character_ref.png");
+    const file = new File([bytes], filename, { type: mime, lastModified: Date.now() });
+    cachedReferencePayload = { sha256: String(payload.sha256 || ""), filename, mime, file };
+    return cachedReferencePayload;
+  }
+
+  function composerScope(field) {
+    const box = flowPromptBox(field);
+    if (box) return box;
+    let node = field;
+    for (let depth = 0; node && depth < 6; depth += 1) {
+      if (node.querySelectorAll && node.querySelectorAll("button").length >= 2) return node;
+      node = node.parentElement || node.getRootNode?.().host || null;
+      if (node === document.body) break;
+    }
+    return field?.parentElement || document.body;
+  }
+
+  function findAttachedReferenceThumbnails(scope) {
+    const roots = [scope];
+    if (scope?.parentElement) roots.push(scope.parentElement);
+    const seen = new Set();
+    const thumbs = [];
+    for (const root of roots) {
+      if (!root) continue;
+      for (const el of queryAllDeep("img, [style*='background-image'], [data-testid*='ingredient'], [data-testid*='reference'], [data-testid*='attachment'], [class*='ingredient'], [class*='attachment'], [class*='chip'], [class*='thumb']", root)) {
+        if (seen.has(el) || !isVisible(el)) continue;
+        seen.add(el);
+        const rect = el.getBoundingClientRect();
+        // Attached reference chips inside the composer are small thumbnails (typically 24px - 180px).
+        if (rect.width < 20 || rect.height < 20 || rect.width > 220 || rect.height > 220) continue;
+        if (el.tagName === "IMG") {
+          const src = String(el.currentSrc || el.src || "");
+          if (!src || /avatar|profile|logo|icon/i.test(src + " " + labelText(el))) continue;
+          thumbs.push(el);
+          continue;
+        }
+        const bg = getComputedStyle(el).backgroundImage || "";
+        if (bg && bg !== "none" && /url\(/i.test(bg)) {
+          thumbs.push(el);
+        }
+      }
+    }
+    return thumbs;
+  }
+
+  function findLockButtonsInComposer(scope, thumbs) {
+    const searchRoots = [...thumbs.map(t => t.closest("[role='listitem'], [class*='chip'], [class*='thumb'], [class*='ingredient'], [class*='attachment'], div") || t), scope];
+    const buttons = [];
+    const seen = new Set();
+    for (const root of searchRoots) {
+      if (!root) continue;
+      for (const btn of queryAllDeep("button, [role='button']", root)) {
+        if (seen.has(btn) || !isVisible(btn)) continue;
+        seen.add(btn);
+        const meta = [
+          labelText(btn),
+          (btn.innerText || btn.textContent || "").trim().toLowerCase(),
+          ...queryAllDeep("mat-icon, i, span, svg", btn).map(icon => (icon.getAttribute?.("data-mat-icon-name") || icon.textContent || "").trim().toLowerCase())
+        ].join(" ");
+        if (/\block\b|\bunlock\b|lock_open|keep|pin|закреп|замок|фиксир|удерж/i.test(meta)) {
+          const alreadyLocked = btn.getAttribute("aria-pressed") === "true" ||
+            (/\block\b/i.test(meta) && !/lock_open|\bunlock\b|разблок|откреп/i.test(meta) && btn.classList.contains("active"));
+          buttons.push({ button: btn, meta, alreadyLocked });
+        }
+      }
+    }
+    return buttons;
+  }
+
+  async function ensureLockClicked(scope, sceneNumber) {
+    const thumbs = findAttachedReferenceThumbnails(scope);
+    const locks = findLockButtonsInComposer(scope, thumbs);
+    for (const entry of locks) {
+      const { button, meta, alreadyLocked } = entry;
+      // Click if aria-pressed === "false" or icon is lock_open / unlock, or if aria-pressed is absent and icon shows unlocked state.
+      const isExplicitlyLocked = button.getAttribute("aria-pressed") === "true" ||
+        (/\block\b/.test(meta) && !/lock_open|unlock/.test(meta) && /locked|закреплен|зафиксирован/i.test(meta));
+      if (!alreadyLocked && !isExplicitlyLocked) {
+        button.click();
+        logFlowStep(sceneNumber, "ref_lock_click", `нажата иконка Lock на референсе (${meta.slice(0, 60)})`);
+        await wait(350);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findAttachTriggerButtons(scope) {
+    const roots = [scope];
+    if (scope?.parentElement) roots.push(scope.parentElement);
+    const out = [];
+    const seen = new Set();
+    for (const root of roots) {
+      if (!root) continue;
+      for (const btn of queryAllDeep("button, [role='button'], label", root)) {
+        if (seen.has(btn) || !isVisible(btn)) continue;
+        seen.add(btn);
+        const text = [
+          labelText(btn),
+          (btn.innerText || btn.textContent || "").trim().toLowerCase(),
+          ...queryAllDeep("mat-icon, i, span", btn).map(n => (n.getAttribute?.("data-mat-icon-name") || n.textContent || "").trim().toLowerCase())
+        ].join(" ");
+        if (/ingredient|attach\s*to\s*prompt|add\s*(?:image|reference|media|photo|ingredient)|upload\s*(?:image|reference)|reference|add_photo_alternate|image|attach_file|прикреп|ингредиент|референс|добавить\s*(?:изображ|фото|картинк)/i.test(text)) {
+          // Exclude the main generate / submit button!
+          if (/create|generate|submit|send|arrow_forward|spark|создать|сгенерир/i.test(text) && !/ingredient|attach|upload|add_photo/i.test(text)) {
+            continue;
+          }
+          out.push(btn);
+        }
+      }
+    }
+    return out;
+  }
+
+  function findImageFileInputs(scope) {
+    const localInputs = queryAllDeep("input[type='file']", scope);
+    const globalInputs = queryAllDeep("input[type='file']", document);
+    const all = [...new Set([...localInputs, ...globalInputs])];
+    return all.filter(inp => {
+      if (inp.disabled) return false;
+      const accept = String(inp.getAttribute("accept") || "").toLowerCase();
+      return !accept || accept.includes("image") || accept.includes(".png") || accept.includes(".jpg") || accept.includes("*/*");
+    });
+  }
+
+  function attachFileToInput(input, file) {
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    input.files = dt.files;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  function dispatchPasteAndDropReference(target, file) {
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const pasteEvent = new ClipboardEvent("paste", {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt
+      });
+      target.dispatchEvent(pasteEvent);
+    } catch (_) {}
+    try {
+      const dtDrop = new DataTransfer();
+      dtDrop.items.add(file);
+      for (const type of ["dragenter", "dragover", "drop"]) {
+        const dragEv = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dtDrop });
+        target.dispatchEvent(dragEv);
+      }
+    } catch (_) {}
+  }
+
+  async function ensureCharacterReferenceAttached(item, field) {
+    const refCfg = item?.referenceLock;
+    if (!refCfg || !refCfg.enabled) return;
+    const scope = composerScope(field);
+    const existingThumbs = findAttachedReferenceThumbnails(scope);
+    if (existingThumbs.length > 0) {
+      logFlowStep(item.number, "ref_already_attached", `миниатюра референса уже прикреплена (${existingThumbs.length} шт.)`);
+      await ensureLockClicked(scope, item.number);
+      return;
+    }
+
+    showStatus(
+      `Прикрепляю референс персонажа перед сценой ${pad3(item.number)}…`,
+      "Проверяю панель Ingredients / Attach to prompt в Google Flow и загружаю референс."
+    );
+    const refData = await fetchReferenceFile(refCfg.sha256);
+    logFlowStep(item.number, "ref_attach_start", `прикрепляю ${refData.filename} (режим ${refCfg.mode})`);
+
+    // Step 1: Try existing <input type="file"> if already in DOM, else open attachment panel (*Ingredients* / *Attach to prompt*)
+    let fileInputs = findImageFileInputs(scope);
+    if (!fileInputs.length) {
+      const triggers = findAttachTriggerButtons(scope);
+      for (const trigger of triggers.slice(0, 3)) {
+        trigger.click();
+        await wait(450);
+        fileInputs = findImageFileInputs(scope);
+        if (fileInputs.length) break;
+        // Look for an upload menu button inside newly opened popover/dialog
+        const menuButtons = queryAllDeep("button, [role='menuitem'], label", document)
+          .filter(el => isVisible(el) && /upload|загруз|computer|устройств|file|файл|attach\s*to\s*prompt/i.test(labelText(el) + " " + (el.innerText || "")));
+        for (const mb of menuButtons.slice(0, 2)) {
+          mb.click();
+          await wait(350);
+          fileInputs = findImageFileInputs(scope);
+          if (fileInputs.length) break;
+        }
+        if (fileInputs.length) break;
+      }
+    }
+
+    if (fileInputs.length) {
+      attachFileToInput(fileInputs[0], refData.file);
+    } else {
+      dispatchPasteAndDropReference(field, refData.file);
+    }
+
+    // Wait up to 8s for the reference thumbnail chip to appear in the composer
+    const attachDeadline = Date.now() + 8000;
+    let attached = false;
+    while (Date.now() < attachDeadline) {
+      const liveField = findPromptField() || field;
+      const liveScope = composerScope(liveField);
+      if (findAttachedReferenceThumbnails(liveScope).length > 0) {
+        attached = true;
+        await ensureLockClicked(liveScope, item.number);
+        break;
+      }
+      await wait(400);
+    }
+
+    if (!attached) {
+      // Fallback attempt via paste/drop onto the composer box if file input didn't populate the chip
+      const liveField = findPromptField() || field;
+      const liveScope = composerScope(liveField);
+      dispatchPasteAndDropReference(liveScope, refData.file);
+      const fallbackDeadline = Date.now() + 3500;
+      while (Date.now() < fallbackDeadline) {
+        if (findAttachedReferenceThumbnails(composerScope(findPromptField() || liveField)).length > 0) {
+          attached = true;
+          await ensureLockClicked(composerScope(findPromptField() || liveField), item.number);
+          break;
+        }
+        await wait(350);
+      }
+    }
+
+    if (attached) {
+      logFlowStep(item.number, "ref_attached_ok", `референс ${refData.filename} прикреплён и проверен`);
+    } else {
+      logFlowStep(item.number, "ref_attach_warn", `не удалось визуально подтвердить чип референса ${refData.filename}; продолжаю отправку`);
+    }
+  }
+
   async function runHeldPrompt() {
     if (!heldPrompt || processing) return;
     processing = true;
@@ -1007,8 +1260,11 @@
       if (!item.submitted) {
         if (stopRequested || latestQueue?.status === "stopped") throw new Error("Очередь остановлена до отправки сцены.");
         logFlowStep(item.number, "wait_ready", "ожидание готовности поля промпта и кнопки генерации");
-        const { field } = await waitForControls(item);
+        const { field: initialField } = await waitForControls(item);
         if (stopRequested || latestQueue?.status === "stopped") throw new Error("Очередь остановлена до отправки сцены.");
+        await ensureCharacterReferenceAttached(item, initialField);
+        if (stopRequested || latestQueue?.status === "stopped") throw new Error("Очередь остановлена до отправки сцены.");
+        const field = findPromptField() || initialField;
         const before = mediaSignatures();
         setText(field, item.prompt);
         await waitForReadyToSubmit(item.prompt);
@@ -1211,10 +1467,14 @@
           prompt: next.prompt,
           attempts: Math.max(0, Number(next.attempts) || 0),
           leaseId: String(next.lease_id || ""),
+          referenceLock: next.reference_lock || { enabled: false },
+          isCharacterReference: next.is_character_reference === true,
           submitted: false,
           baseline: new Set()
         };
-        $("scene").textContent = `Текущая сцена: ${String(next.number).padStart(3, "0")}`;
+        $("scene").textContent = next.is_character_reference
+          ? "Авто-референс персонажа (CHARACTER DESIGN BIBLE)"
+          : `Текущая сцена: ${String(next.number).padStart(3, "0")}`;
         runHeldPrompt();
       } else if (next.state === "pacing") {
         $("scene").textContent = next.next_number

@@ -14,10 +14,23 @@ class SceneSpec:
     duration_sec: float | None = None
     narration: str = ""
     narration_ru: str = ""
+    narration_nl: str = ""
+    narration_de: str = ""
+    narration_by_lang: dict[str, str] = field(default_factory=dict)
     source_line: int = 0
     warnings: list[str] = field(default_factory=list)
     image_path: Path | None = None
     audio_path: Path | None = None
+
+    def native_narration(self, code: str) -> str:
+        lang = str(code or "").strip().lower()
+        if lang == "ru":
+            return (self.narration_ru or self.narration_by_lang.get("ru") or "").strip()
+        if lang == "nl":
+            return (self.narration_nl or self.narration_by_lang.get("nl") or "").strip()
+        if lang == "de":
+            return (self.narration_de or self.narration_by_lang.get("de") or "").strip()
+        return str(self.narration_by_lang.get(lang) or "").strip()
 
     @property
     def resolved_duration(self) -> float | None:
@@ -34,6 +47,9 @@ class SceneSpec:
             "prompt": self.prompt,
             "narration": self.narration,
             "narration_ru": self.narration_ru,
+            "narration_nl": self.narration_nl,
+            "narration_de": self.narration_de,
+            "narration_by_lang": dict(self.narration_by_lang),
             "image_path": str(self.image_path) if self.image_path else None,
             "audio_path": str(self.audio_path) if self.audio_path else None,
             "warnings": list(self.warnings),
