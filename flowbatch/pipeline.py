@@ -217,6 +217,8 @@ class AutoPipeline:
             if total:
                 return f"Шаг {number} (Фото · Flow): пропущен — все {total}/{total} изображений готовы."
             return f"{STEP_LABELS[name]}: фото уже есть для всех сцен."
+        if plan.get("voice_engine") == "edge":
+            return f"Шаг {number} (Озвучка · Edge-TTS): пропущен — все дорожки уже готовы."
         if plan.get("voice_engine") == "local":
             return f"Шаг {number} (Озвучка · Chatterbox ПК): пропущен — все дорожки уже готовы."
         return f"Шаг {number} (Озвучка · AI Studio): пропущен — все дорожки уже готовы."
@@ -230,7 +232,7 @@ class AutoPipeline:
         plan = plan or {}
         if plan.get("needs_images"):
             self._set_navigation("flow")
-        if plan.get("needs_voice") and plan.get("voice_engine") != "local":
+        if plan.get("needs_voice") and plan.get("voice_engine") not in {"local", "edge"}:
             self._set_navigation("aistudio")
         self._set_navigation("program")
 
@@ -258,8 +260,8 @@ class AutoPipeline:
             self._wait_render()
 
     def _voice_is_local(self) -> bool:
-        plan_local = str((self._last_plan or {}).get("voice_engine") or "") == "local"
-        settings_local = str((self.options.get("voice") or {}).get("engine") or "ai") == "local"
+        plan_local = str((self._last_plan or {}).get("voice_engine") or "") in {"local", "edge"}
+        settings_local = str((self.options.get("voice") or {}).get("engine") or "ai") in {"local", "edge"}
         return plan_local or settings_local
 
     def _set_navigation(self, target: str, wait: bool = True) -> None:

@@ -43,9 +43,12 @@ from .error_journal import ErrorJournal
 from .ffmpeg import FFmpegError, VIDEO_ENCODERS, check_ffmpeg, find_ffmpeg, validate_video_encoder
 from .prompt_parser import (
     decode_master_text,
+    extract_character_design_bible_prompt,
     extract_docx_text,
+    has_native_narration,
     has_native_russian_narration,
     load_master_prompt,
+    native_narration_languages,
 )
 from .renderer import (
     DEFAULT_AUDIO_PAD_TAIL_SEC,
@@ -71,7 +74,7 @@ from .translations import (
 )
 from . import word_align, updater
 from .updater import UpdateError
-from . import chatterbox_engine, chatterbox_profiles, local_tts
+from . import chatterbox_engine, chatterbox_profiles, edge_tts_engine, local_tts
 from .local_tts import LocalVoiceError, LocalVoiceJob
 from .voice import (
     DEFAULT_VOICE_DIRECTION,
@@ -337,13 +340,15 @@ _IMAGE_PROMPT_HEADER = re.compile(
 _GENERIC_PROMPT_HEADER = re.compile(r"^\s*(?:prompt|промпт)\s*[:：]\s*(?P<inline>.*)$", re.I)
 _DESCRIPTION_HEADER = re.compile(r"^\s*(?:описание изображения|visual description)\s*(?:\([^)]*\))?\s*[:：]\s*(?P<inline>.*)$", re.I)
 _METADATA_LINE = re.compile(
-    r"^\s*(?:narration(?:\s+(?:excerpt|fragment|text))?|voice[- ]?over|озвучка|"
+    r"^\s*(?:narration(?:\s+(?:excerpt|fragment|text))?|voice[- ]?over|озвучка|spreker|verteller|sprecher(?:text)?|"
     r"описание изображения|монтаж|текст на экране|on[- ]screen text|editing notes?)"
     r"(?:\s*\([^)]*\))?\s*[:：—-]",
     re.I,
 )
 _END_DOCUMENT_SECTION = re.compile(
-    r"^\s*\d{1,2}\.\s+(?:полный\s+русский\s+текст\s+озвучки|расч[её]т хронометража|"
+    r"^\s*\d{1,2}\.\s+(?:полный\s+(?:русский|нидерландский|голландский|немецкий)\s+текст\s+озвучки|"
+    r"volledige\s+nederlandse\b|vollst[aä]ndiger\s+deutscher\b|"
+    r"расч[её]т хронометража|"
     r"последовательный список промптов|инструкци(?:я|и) по генерации изображений|"
     r"инструкци(?:я|и) по монтажу|финальный контроль качества|"
     r"итоговые(?:\s+производственные)? показатели)\b",
@@ -586,6 +591,10 @@ def _voice_is_local(voice: dict) -> bool:
     return str((voice or {}).get("engine") or "ai") == "local"
 
 
+def _voice_is_edge(voice: dict) -> bool:
+    return str((voice or {}).get("engine") or "ai") == "edge"
+
+
 _FOLDER_DIALOG_CODE = r"""
 import sys
 import tkinter as tk
@@ -764,11 +773,14 @@ class WebState:
             records = {}
         result: dict[int, str] = {}
         for scene in scenes:
-            if language == "ru":
-                native_ru = getattr(scene, "narration_ru", "").strip()
-                if native_ru:
-                    result[scene.number] = native_ru
-                    continue
+            native_val = (
+                scene.native_narration(language)
+                if hasattr(scene, "native_narration")
+                else (getattr(scene, f"narration_{language}", "") or "").strip()
+            )
+            if native_val:
+                result[scene.number] = native_val
+                continue
             narration = scene.narration.strip()
             record = records.get(str(scene.number), {}) if isinstance(records, dict) else {}
             digest = hashlib.sha256(narration.encode("utf-8")).hexdigest()
@@ -787,15 +799,24 @@ class WebState:
             return raw.strip().lower() in {"1", "true", "yes", "on", "native", "direct"}
         return bool(raw)
 
-    def _script_has_native_russian(self, scenes: list | None = None) -> bool:
+    def _script_native_languages(self, scenes: list | None = None) -> list[str]:
         if scenes is None:
             if not self.master_path.is_file():
-                return False
+                return []
             try:
                 _, scenes = load_master_prompt(self.master_path)
             except Exception:
-                return False
-        return has_native_russian_narration(scenes or [])
+                return []
+        return native_narration_languages(scenes or [])
+
+    def _script_has_native_language(self, language: str, scenes: list | None = None) -> bool:
+        code = str(language or "").strip().lower()
+        if not code:
+            return False
+        return code in self._script_native_languages(scenes)
+
+    def _script_has_native_russian(self, scenes: list | None = None) -> bool:
+        return self._script_has_native_language("ru", scenes)
 
     def _ensure_translated_narrations(
         self,
@@ -809,11 +830,14 @@ class WebState:
         name = language_name(language)
         with self.translation_lock:
             cached: dict[int, str] = {}
-            if language == "ru":
-                for scene in scenes:
-                    native_ru = getattr(scene, "narration_ru", "").strip()
-                    if native_ru:
-                        cached[scene.number] = native_ru
+            for scene in scenes:
+                native_val = (
+                    scene.native_narration(language)
+                    if hasattr(scene, "native_narration")
+                    else (getattr(scene, f"narration_{language}", "") or "").strip()
+                )
+                if native_val:
+                    cached[scene.number] = native_val
             if use_ready_text:
                 for scene in scenes:
                     if scene.number not in cached and scene.narration.strip():
@@ -1469,6 +1493,7 @@ class WebState:
         scenes = []
         parse_error = ""
         has_native_ru = False
+        native_languages: list[str] = []
         timeline_warnings: list[str] = []
         image_files = find_images(assets_dir)
         audio_files = find_audio_files(assets_dir)
@@ -1480,7 +1505,8 @@ class WebState:
         if master_exists:
             try:
                 _, parsed = load_master_prompt(master_path)
-                has_native_ru = has_native_russian_narration(parsed)
+                native_languages = native_narration_languages(parsed)
+                has_native_ru = "ru" in native_languages
                 match_scene_images_from_paths(parsed, image_files)
                 match_scene_audio_from_paths(parsed, audio_files)
                 english_audio_paths = match_scene_audio_language_from_paths(parsed, audio_files, "en")
@@ -1492,7 +1518,7 @@ class WebState:
                 narration_by_language = {
                     code: self._load_cached_translations(parsed, code)
                     for code in VOICE_LANGUAGES
-                    if is_translated(code) and (self.translation_cache_path(code).is_file() or (code == "ru" and has_native_ru))
+                    if is_translated(code) and (self.translation_cache_path(code).is_file() or code in native_languages)
                 }
                 audio_by_language = {code: match_scene_audio_language_from_paths(parsed, audio_files, code) for code in VOICE_LANGUAGES}
                 generated_by_language = {code: match_scene_audio_language_from_paths(parsed, generated_audio_files, code) for code in VOICE_LANGUAGES}
@@ -1584,6 +1610,7 @@ class WebState:
                 "error": parse_error,
                 "warnings": timeline_warnings,
                 "has_native_ru": has_native_ru,
+                "native_languages": native_languages,
             },
             "scenes": scenes,
             "assets": {
@@ -1673,7 +1700,136 @@ class WebState:
                 "scene_pause_seconds": float(self.flow_scene_pause_seconds),
                 "requeued": [dict(row) for row in self.flow_requeued],
                 "extension_connected": bool(self.flow_last_seen and now - self.flow_last_seen < 8),
+                "reference": self.flow_reference_snapshot(),
             }
+        
+    # ---- Google Flow Character Reference Lock (v1.16.6) ----
+
+    def _flow_ref_meta_path(self) -> Path:
+        return self.project_dir / "render_assets" / "flow_reference.json"
+
+    def _normalize_character_tag(self, raw: object) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        text = re.sub(r"\s+", "_", text.lstrip("@")).strip("_")
+        if not text:
+            return ""
+        return f"@{text[:64]}"
+
+    def _load_flow_ref_settings(self) -> dict:
+        meta_path = self._flow_ref_meta_path()
+        data = {}
+        if meta_path.is_file():
+            try:
+                data = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception:
+                data = {}
+        mode = str(data.get("mode") or "off").strip().lower()
+        if mode not in {"off", "upload", "auto_first"}:
+            mode = "off"
+        tag = self._normalize_character_tag(data.get("character_tag"))
+        return {"mode": mode, "character_tag": tag}
+
+    def save_flow_ref_settings(self, options: dict | None = None) -> dict:
+        opts = dict(options or {})
+        current = self._load_flow_ref_settings()
+        if "reference_mode" in opts or "mode" in opts:
+            mode = str(opts.get("reference_mode") if "reference_mode" in opts else opts.get("mode") or "off").strip().lower()
+            if mode not in {"off", "upload", "auto_first"}:
+                raise ValueError("Режим фиксации персонажа должен быть off, upload или auto_first.")
+            current["mode"] = mode
+        if "character_tag" in opts:
+            current["character_tag"] = self._normalize_character_tag(opts.get("character_tag"))
+        meta_path = self._flow_ref_meta_path()
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
+        return self.flow_reference_snapshot()
+
+    def _find_flow_ref_file(self, prefix: str) -> Path | None:
+        folder = self.project_dir / "render_assets"
+        if not folder.is_dir():
+            return None
+        for ext in (".png", ".jpg", ".jpeg", ".webp"):
+            candidate = folder / f"{prefix}{ext}"
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        return None
+
+    def clear_flow_reference(self, which: str = "all") -> dict:
+        folder = self.project_dir / "render_assets"
+        if folder.is_dir():
+            patterns = []
+            if which in {"all", "upload"}:
+                patterns.append("flow_character_ref_upload.*")
+            if which in {"all", "auto"}:
+                patterns.append("flow_character_ref_auto.*")
+            for pat in patterns:
+                for path in folder.glob(pat):
+                    path.unlink(missing_ok=True)
+        return self.flow_reference_snapshot()
+
+    def _active_flow_ref_path(self, mode: str | None = None) -> Path | None:
+        resolved_mode = mode or self._load_flow_ref_settings()["mode"]
+        if resolved_mode == "upload":
+            return self._find_flow_ref_file("flow_character_ref_upload")
+        if resolved_mode == "auto_first":
+            return self._find_flow_ref_file("flow_character_ref_auto")
+        return None
+
+    def flow_reference_snapshot(self) -> dict:
+        cfg = self._load_flow_ref_settings()
+        uploaded = self._find_flow_ref_file("flow_character_ref_upload")
+        auto_file = self._find_flow_ref_file("flow_character_ref_auto")
+        active = self._active_flow_ref_path(cfg["mode"])
+        sha = ""
+        mime = ""
+        if active is not None and active.is_file():
+            raw = active.read_bytes()
+            sha = hashlib.sha256(raw).hexdigest()
+            ext = active.suffix.lower()
+            mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+        return {
+            "mode": cfg["mode"],
+            "character_tag": cfg["character_tag"],
+            "uploaded_filename": uploaded.name if uploaded else "",
+            "auto_filename": auto_file.name if auto_file else "",
+            "active_filename": active.name if active else "",
+            "has_uploaded": uploaded is not None,
+            "has_auto": auto_file is not None,
+            "ready": active is not None,
+            "sha256": sha,
+            "mime": mime,
+        }
+
+    def flow_reference_payload(self) -> dict:
+        snap = self.flow_reference_snapshot()
+        active = self._active_flow_ref_path(snap["mode"])
+        if active is None or not active.is_file():
+            return {"ready": False, "mode": snap["mode"]}
+        raw = active.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        ext = active.suffix.lower()
+        mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+        return {
+            "ready": True,
+            "mode": snap["mode"],
+            "filename": active.name,
+            "mime": mime,
+            "sha256": sha,
+            "data_base64": base64.b64encode(raw).decode("ascii"),
+        }
+
+    def _apply_character_tag_to_prompt(self, prompt: str, tag: str) -> str:
+        clean_prompt = str(prompt or "").strip()
+        clean_tag = self._normalize_character_tag(tag)
+        if not clean_tag or not clean_prompt:
+            return clean_prompt
+        if re.match(rf"^{re.escape(clean_tag)}\b", clean_prompt, flags=re.IGNORECASE):
+            return clean_prompt
+        return f"{clean_tag} {clean_prompt}"
 
     def start_flow_queue(self, options: dict | None = None) -> dict:
         with self.media_operation_lock:
@@ -1688,6 +1844,13 @@ class WebState:
             raise ValueError("Пауза между сценами Flow должна быть числом от 0 до 30 секунд.") from exc
         if not math.isfinite(scene_pause) or not (0.0 <= scene_pause <= 30.0):
             raise ValueError("Пауза между сценами Flow должна быть от 0 до 30 секунд.")
+        if "reference_mode" in opts or "character_tag" in opts:
+            self.save_flow_ref_settings(opts)
+        ref_cfg = self._load_flow_ref_settings()
+        ref_mode = ref_cfg["mode"]
+        char_tag = ref_cfg["character_tag"]
+        if ref_mode == "upload" and self._active_flow_ref_path("upload") is None:
+            raise ValueError("Выбран режим «Загрузить референс персонажа», но файл референса ещё не загружен.")
         if self.jobs.snapshot()["job"]["running"]:
             raise RuntimeError("Остановите текущую задачу перед запуском очереди Flow.")
         with self.voice_lock:
@@ -1695,20 +1858,45 @@ class WebState:
                 raise RuntimeError("Сначала завершите или остановите очередь озвучки AI Studio.")
         if not self.master_path.is_file():
             raise ValueError("Сначала загрузите мастер-промпт TXT или DOCX.")
-        _, scenes = load_master_prompt(self.master_path)
+        raw_master, scenes = load_master_prompt(self.master_path)
         if not scenes:
             raise ValueError("В мастер-промпте нет сцен.")
-        missing = set(match_scene_images(scenes, self.assets_dir))
+        match_scene_images_from_paths(scenes, find_images(self.assets_dir))
+        if ref_mode == "auto_first" and self._active_flow_ref_path("auto_first") is None:
+            # If Scene 1 already has a local image on disk, reuse it automatically as the reference!
+            first_existing = next((s.image_path for s in scenes if s.image_path and s.image_path.is_file()), None)
+            if first_existing is not None:
+                folder = self.project_dir / "render_assets"
+                folder.mkdir(parents=True, exist_ok=True)
+                ext = first_existing.suffix.lower() if first_existing.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} else ".png"
+                shutil.copy2(first_existing, folder / f"flow_character_ref_auto{ext}")
+                self.jobs.log(f"Flow: авто-референс персонажа взят из готового кадра {first_existing.name}.")
+        missing = {f"{scene.number:03d}" for scene in scenes if scene.image_path is None}
         queued = []
+        if ref_mode == "auto_first" and self._active_flow_ref_path("auto_first") is None:
+            bible_prompt = _image_prompt(extract_character_design_bible_prompt(raw_master))
+            if bible_prompt:
+                queued.append({
+                    "number": 0,
+                    "prompt": self._apply_character_tag_to_prompt(bible_prompt, char_tag),
+                    "is_character_reference": True,
+                })
         for scene in scenes:
             if f"{scene.number:03d}" not in missing:
                 continue
             prompt = _image_prompt(scene.prompt)
             if not prompt:
                 raise ValueError(f"У сцены {scene.number:03d} пустой промпт для Flow.")
-            queued.append({"number": scene.number, "prompt": prompt})
+            queued.append({
+                "number": scene.number,
+                "prompt": self._apply_character_tag_to_prompt(prompt, char_tag),
+            })
         if not queued:
             raise ValueError("Фото уже найдены для всех сцен. Очередь Flow не нужна.")
+        if ref_mode == "auto_first" and self._active_flow_ref_path("auto_first") is None and not queued[0].get("is_character_reference"):
+            self._flow_capture_first_number = int(queued[0]["number"])
+        else:
+            self._flow_capture_first_number = None
         with self.flow_lock:
             if self.flow_status in {"queued", "running"}:
                 raise RuntimeError("Очередь Flow уже выполняется. Сначала остановите её.")
@@ -1772,8 +1960,26 @@ class WebState:
             item = dict(self.flow_current)
         attempt = int(item.get("attempts", 0))
         suffix = f" (повторная попытка {attempt}/{FLOW_AUTO_RETRY_LIMIT})" if attempt else ""
-        self.jobs.log(f"Flow: передаю промпт сцены {item['number']:03d}{suffix} в обычную вкладку Chrome.")
+        ref_snap = self.flow_reference_snapshot()
+        use_ref_lock = (
+            ref_snap["mode"] in {"upload", "auto_first"}
+            and ref_snap["ready"]
+            and not item.get("is_character_reference")
+            and int(item.get("number", -1)) != getattr(self, "_flow_capture_first_number", None)
+        )
+        if item.get("is_character_reference"):
+            self.jobs.log(f"Flow: передаю портрет персонажа (CHARACTER DESIGN BIBLE){suffix} для авто-референса.")
+        else:
+            lock_note = " [Reference Lock]" if use_ref_lock else ""
+            self.jobs.log(f"Flow: передаю промпт сцены {item['number']:03d}{lock_note}{suffix} в обычную вкладку Chrome.")
         payload = {"state": "prompt", **item, "lease_id": lease_id}
+        if use_ref_lock:
+            payload["reference_lock"] = {
+                "enabled": True,
+                "mode": ref_snap["mode"],
+                "sha256": ref_snap["sha256"],
+                "filename": ref_snap["active_filename"],
+            }
         if attempt:
             payload["attempts"] = attempt
             payload["max_retries"] = FLOW_AUTO_RETRY_LIMIT
@@ -1781,7 +1987,7 @@ class WebState:
 
     def save_flow_image(self, number: int, data: bytes, mime: str = "", lease_id: str = "") -> dict:
         number = int(number)
-        if not 1 <= number <= 999999:
+        if not 0 <= number <= 999999:
             raise ValueError("Некорректный номер сцены Flow.")
         image_bytes = bytes(data)
         if not image_bytes or len(image_bytes) > MAX_FLOW_IMAGE_BYTES:
@@ -1797,6 +2003,15 @@ class WebState:
                 raise ValueError("Сохранение не совпадает с текущей сценой очереди Flow.")
             if lease_id and lease_id != self.flow_lease_id:
                 raise FlowLeaseError("Аренда сцены Flow истекла или передана другой вкладке; изображение не сохранено.")
+            if number == 0 and current.get("is_character_reference"):
+                ref_folder = self.project_dir / "render_assets"
+                ref_folder.mkdir(parents=True, exist_ok=True)
+                for old in ref_folder.glob("flow_character_ref_auto.*"):
+                    old.unlink(missing_ok=True)
+                ref_target = ref_folder / f"flow_character_ref_auto{extension}"
+                ref_target.write_bytes(image_bytes)
+                self.jobs.log(f"Flow: авто-референс персонажа (CHARACTER DESIGN BIBLE) сохранён как {ref_target.name}.")
+                return {"number": 0, "saved": ref_target.name, "already_saved": False, "is_character_reference": True}
             if not self.master_path.is_file():
                 raise ValueError("Мастер-промпт проекта не найден; изображение не сохранено.")
             _, scenes = load_master_prompt(self.master_path)
@@ -1826,6 +2041,20 @@ class WebState:
                 except OSError:
                     pass
                 raise ValueError(f"Не удалось записать изображение Flow в проект: {exc}") from exc
+            if (
+                int(current.get("number", -1)) == getattr(self, "_flow_capture_first_number", None)
+                or (
+                    self._load_flow_ref_settings()["mode"] == "auto_first"
+                    and self._active_flow_ref_path("auto_first") is None
+                )
+            ):
+                ref_folder = self.project_dir / "render_assets"
+                ref_folder.mkdir(parents=True, exist_ok=True)
+                for old in ref_folder.glob("flow_character_ref_auto.*"):
+                    old.unlink(missing_ok=True)
+                ref_target = ref_folder / f"flow_character_ref_auto{extension}"
+                shutil.copy2(target, ref_target)
+                self.jobs.log(f"Flow: кадр сцены {number:03d} сохранён как авто-референс персонажа ({ref_target.name}).")
 
         self.jobs.log(f"Flow: изображение сцены {number:03d} сохранено как assets/images_flow/{target.name}.")
         return {"number": number, "saved": target.name, "already_saved": False}
@@ -1897,13 +2126,17 @@ class WebState:
 
             was_stopped = self.flow_status == "stopped"
             if result == "done":
-                if not self.master_path.is_file():
-                    raise ValueError("Нельзя отметить Flow-сцену готовой без мастер-промпта проекта.")
-                _, scenes = load_master_prompt(self.master_path)
-                match_scene_images_from_paths(scenes, find_images(self.assets_dir))
-                scene = next((row for row in scenes if row.number == number), None)
-                if scene is None or scene.image_path is None or not scene.image_path.is_file():
-                    raise ValueError("Изображение Flow ещё не сохранено в проект; сцена оставлена в очереди.")
+                if number == 0 and current.get("is_character_reference"):
+                    if self._active_flow_ref_path("auto_first") is None:
+                        raise ValueError("Авто-референс персонажа ещё не сохранён в проект; шаг оставлен в очереди.")
+                else:
+                    if not self.master_path.is_file():
+                        raise ValueError("Нельзя отметить Flow-сцену готовой без мастер-промпта проекта.")
+                    _, scenes = load_master_prompt(self.master_path)
+                    match_scene_images_from_paths(scenes, find_images(self.assets_dir))
+                    scene = next((row for row in scenes if row.number == number), None)
+                    if scene is None or scene.image_path is None or not scene.image_path.is_file():
+                        raise ValueError("Изображение Flow ещё не сохранено в проект; сцена оставлена в очереди.")
                 self.flow_completed.append(number)
                 if attempt:
                     for row in reversed(self.flow_retry_history):
@@ -2212,7 +2445,7 @@ class WebState:
     ) -> None:
         if code == "en" or use_ready_text or is_language_installed(code):
             return
-        if code == "ru" and self._script_has_native_russian(scenes):
+        if self._script_has_native_language(code, scenes):
             return
         raise ValueError(
             f"Пакет перевода для «{language_name(code)}» ещё не скачан. "
@@ -2222,13 +2455,14 @@ class WebState:
     def voice_language_catalog(self) -> dict:
         with self.language_lock:
             jobs = {code: dict(job) for code, job in self.language_jobs.items()}
-        native_ru = self._script_has_native_russian()
+        native_codes = set(self._script_native_languages())
         rows = []
         for code, info in VOICE_LANGUAGES.items():
             job = jobs.get(code, {})
+            is_native = code in native_codes
             if code == "en":
                 state, installed = "builtin", True
-            elif code == "ru" and native_ru and not is_language_installed(code):
+            elif is_native and not is_language_installed(code):
                 state, installed = "native", True
             else:
                 installed = is_language_installed(code)
@@ -2245,11 +2479,11 @@ class WebState:
                 "name": info["name"],
                 "size": info.get("size") or "",
                 "installed": installed,
-                "native": bool(code == "ru" and native_ru),
+                "native": bool(is_native),
                 "state": state,
                 "error": str(job.get("error") or "") if state == "error" else "",
             })
-        return {"status": "ok", "languages": rows}
+        return {"status": "ok", "languages": rows, "native_languages": sorted(native_codes)}
 
     def start_language_install(self, code: str) -> dict:
         code = str(code or "").strip().lower()
@@ -2342,15 +2576,16 @@ class WebState:
         _, scenes = load_master_prompt(self.master_path)
         if not scenes:
             raise ValueError("В мастер-промпте нет сцен.")
-        native_ru_in_script = has_native_russian_narration(scenes)
-        if options.get("languages") is None and not options.get("translate_to_russian") and native_ru_in_script:
-            # Auto-detect native Russian script when caller didn't explicitly pick languages:
-            # if every narrated scene has only Russian text, default to ["ru"]; if bilingual, ["en", "ru"].
+        native_codes = native_narration_languages(scenes)
+        if options.get("languages") is None and not options.get("translate_to_russian") and native_codes:
+            # Auto-detect native narration languages (RU / NL / DE / etc.) when caller didn't explicitly pick languages:
+            # if every narrated scene matches one of the native non-EN texts, select only `native_codes`; if bilingual with EN, include `"en"`.
             has_distinct_en = any(
-                scene.narration.strip() and scene.narration.strip() != getattr(scene, "narration_ru", "").strip()
+                scene.narration.strip()
+                and scene.narration.strip() not in {scene.native_narration(c) for c in native_codes if scene.native_narration(c)}
                 for scene in scenes
             )
-            languages = ["en", "ru"] if has_distinct_en else ["ru"]
+            languages = normalize_languages((["en"] + native_codes) if has_distinct_en else native_codes, include_source=False)
         else:
             languages = self._voice_languages_from_options(options)
         for code in languages:
@@ -2395,8 +2630,8 @@ class WebState:
                 continue
             need = [scene for scene in eligible if scene.number in missing_by_language[code]]
             if need:
-                if code == "ru" and all(bool(getattr(s, "narration_ru", "").strip()) for s in need):
-                    self.jobs.log("Озвучка RU: обнаружен готовый русский текст в сценарии — этап машинного перевода пропущен.")
+                if all(bool(s.native_narration(code) if hasattr(s, "native_narration") else getattr(s, f"narration_{code}", "").strip()) for s in need):
+                    self.jobs.log(f"Озвучка {code.upper()}: обнаружен готовый текст ({language_name(code)}) в сценарии — этап машинного перевода пропущен.")
                 elif use_ready_text:
                     self.jobs.log(f"Озвучка {language_name(code)}: включён режим «готовый текст без перевода» — автоперевод пропущен.")
                 else:
@@ -2551,7 +2786,7 @@ class WebState:
 
     def local_voice_snapshot(self) -> dict:
         profiles = self.chatterbox_store().list()
-        native_ru = self._script_has_native_russian()
+        native_codes = set(self._script_native_languages())
         languages = []
         for code in VOICE_LANGUAGES:
             if code not in chatterbox_profiles.CHATTERBOX_LANGUAGES:
@@ -2568,7 +2803,7 @@ class WebState:
                 "voices": voices,
                 "default": voices[0]["key"] if voices else None,
                 "translated": translated,
-                "package_ready": (not translated) or is_language_installed(code) or (code == "ru" and native_ru),
+                "package_ready": (not translated) or is_language_installed(code) or (code in native_codes),
             })
         return {
             "engine": "chatterbox",
@@ -2579,6 +2814,25 @@ class WebState:
             "profiles": profiles,
             "chatterbox_languages": chatterbox_profiles.language_choices(),
             "unsupported_languages": chatterbox_profiles.unsupported_languages(),
+            "edge_tts": self.edge_voice_snapshot(),
+            "run": self.local_voice.snapshot(),
+        }
+
+    def edge_voice_snapshot(self) -> dict:
+        native_codes = set(self._script_native_languages())
+        rows = []
+        for item in edge_tts_engine.catalog_by_language():
+            code = item["code"]
+            translated = is_translated(code)
+            rows.append({
+                **item,
+                "translated": translated,
+                "native": code in native_codes,
+                "package_ready": (not translated) or is_language_installed(code) or (code in native_codes),
+            })
+        return {
+            "available": edge_tts_engine.is_available(),
+            "languages": rows,
             "run": self.local_voice.snapshot(),
         }
 
@@ -2617,7 +2871,7 @@ class WebState:
         if voice_key not in profiles:
             return f"Для языка «{language_name(code)}» нет голоса. Создайте профиль голоса выше."
         if is_translated(code) and not use_ready_text and not is_language_installed(code):
-            if code == "ru" and self._script_has_native_russian():
+            if self._script_has_native_language(code):
                 return ""
             return f"Пакет перевода для «{language_name(code)}» ещё не скачан. Нажмите «Скачать» рядом с этим языком в настройках озвучки."
         return ""
@@ -2661,8 +2915,8 @@ class WebState:
             if is_translated(code):
                 need = [scene for scene in scope if scene.narration.strip() and scene.number not in existing]
                 if need:
-                    if code == "ru" and all(bool(getattr(s, "narration_ru", "").strip()) for s in need):
-                        self.local_voice.report("Использую готовый русский текст озвучки без перевода…")
+                    if all(bool(s.native_narration(code) if hasattr(s, "native_narration") else getattr(s, f"narration_{code}", "").strip()) for s in need):
+                        self.local_voice.report(f"Использую готовый текст озвучки ({language_name(code)}) без перевода…")
                     elif use_ready_text:
                         self.local_voice.report("Использую готовый текст озвучки без перевода…")
                     else:
@@ -2815,6 +3069,189 @@ class WebState:
             cancel.set()  # the next scene is not sent to the model
         self.local_voice.stop()
         return {"status": "stopping"}
+
+    # ---- Edge-TTS voice-over (nl-NL / de-DE / ru-RU / en-US neural narrators without Google quota) ----
+
+    def _edge_voice_problem(self, code: str, voice_id: str, *, use_ready_text: bool = False) -> str:
+        if code not in VOICE_LANGUAGES:
+            return f"Неизвестный язык озвучки: {code}."
+        if not edge_tts_engine.is_available():
+            return "Библиотека edge-tts не установлена. Выполните `pip install edge-tts` или перезапустите лаунчер."
+        try:
+            edge_tts_engine.validate_edge_voice(code, voice_id)
+        except ValueError as exc:
+            return str(exc)
+        if not find_ffmpeg(self.saved_ffmpeg_path() or None):
+            return "Для сохранения WAV-файлов Edge-TTS нужен FFmpeg. Скачайте его во вкладке «Загрузки»."
+        if is_translated(code) and not use_ready_text and not is_language_installed(code):
+            if self._script_has_native_language(code):
+                return ""
+            return f"Пакет перевода для «{language_name(code)}» ещё не скачан. Нажмите «Скачать» рядом с этим языком или используйте готовый текст."
+        return ""
+
+    def _edge_voice_track(
+        self,
+        code: str,
+        voice_id: str,
+        only_numbers=None,
+        *,
+        use_ready_text: bool = False,
+        rate: str = "+0%",
+    ):
+        resolved_voice = edge_tts_engine.validate_edge_voice(code, voice_id)
+        problem = self._edge_voice_problem(code, resolved_voice, use_ready_text=use_ready_text)
+        if problem:
+            raise ValueError(problem)
+        if not self.master_path.is_file():
+            raise ValueError("Сначала загрузите мастер-промпт.")
+        ffmpeg_bin = find_ffmpeg(self.saved_ffmpeg_path() or None)
+
+        def build_items():
+            _, scenes = load_master_prompt(self.master_path)
+            if not scenes:
+                raise ValueError("В мастер-промпте нет сцен.")
+            scope = [scene for scene in scenes if only_numbers is None or int(scene.number) in only_numbers]
+            audio_files = find_audio_files(self.assets_dir)
+            existing = set(match_scene_audio_language_from_paths(scope, audio_files, code).keys())
+            translated: dict[int, str] = {}
+            if is_translated(code):
+                need = [scene for scene in scope if scene.narration.strip() and scene.number not in existing]
+                if need:
+                    if all(bool(s.native_narration(code) if hasattr(s, "native_narration") else getattr(s, f"narration_{code}", "").strip()) for s in need):
+                        self.local_voice.report(f"Использую готовый текст озвучки ({language_name(code)}) без перевода…")
+                    elif use_ready_text:
+                        self.local_voice.report("Использую готовый текст озвучки без перевода…")
+                    else:
+                        self.local_voice.report(f"Готовлю перевод narration → {language_name(code)}…")
+                    translated = (
+                        self._ensure_translated_narrations(need, code, use_ready_text=True)
+                        if use_ready_text
+                        else self._ensure_translated_narrations(need, code)
+                    )
+
+            def text_for(scene):
+                if code == "en":
+                    return scene.narration
+                text = str(translated.get(scene.number) or "").strip()
+                if scene.narration.strip() and scene.number not in existing and not text:
+                    raise LocalVoiceError(f"Не найден текст ({language_name(code)}) narration для сцены {scene.number:03d}.")
+                return text
+
+            items = local_tts.scene_items(scope, existing, self.assets_dir / "audio_ai_studio" / audio_folder(code), text_for)
+            note = "" if items else "Все сцены этого языка уже озвучены."
+            return items, note
+
+        def load(_key):
+            return edge_tts_engine.EdgeTtsSynthesizer(resolved_voice, ffmpeg_bin, rate=rate)
+
+        return build_items, load
+
+    def _edge_auto_plan(self, voice_options: dict) -> dict:
+        if not self.master_path.is_file():
+            raise ValueError("Сначала загрузите мастер-промпт TXT или DOCX.")
+        use_ready_text = self._parse_use_ready_text(voice_options)
+        _, scenes = load_master_prompt(self.master_path)
+        native_codes = native_narration_languages(scenes)
+        if voice_options.get("languages") is None and native_codes:
+            has_distinct_en = any(
+                scene.narration.strip()
+                and scene.narration.strip() not in {scene.native_narration(c) for c in native_codes if scene.native_narration(c)}
+                for scene in scenes
+            )
+            codes = normalize_languages((["en"] + native_codes) if has_distinct_en else native_codes, include_source=False)
+        else:
+            codes = self._voice_languages_from_options(voice_options)
+        chosen_voices = dict(voice_options.get("voices") or {})
+        audio_files = find_audio_files(self.assets_dir)
+        per_language: dict[str, int] = {}
+        voices: dict[str, str] = {}
+        problems: list[str] = []
+        for code in codes:
+            existing = set(match_scene_audio_language_from_paths(scenes, audio_files, code).keys())
+            items = local_tts.scene_items(
+                scenes, existing, self.assets_dir / "audio_ai_studio" / audio_folder(code), lambda scene: scene.narration
+            )
+            if not items:
+                continue
+            voice_id = str(chosen_voices.get(code) or edge_tts_engine.default_voice_for_language(code)).strip()
+            problem = self._edge_voice_problem(code, voice_id, use_ready_text=use_ready_text)
+            if problem:
+                problems.append(problem)
+                continue
+            per_language[code] = len(items)
+            voices[code] = voice_id
+        if problems:
+            raise ValueError(" ".join(dict.fromkeys(problems)))
+        return {
+            "languages": list(per_language),
+            "tracks": sum(per_language.values()),
+            "per_language": per_language,
+            "voices": voices,
+            "warnings": [],
+            "use_ready_text": use_ready_text,
+        }
+
+    def _start_edge_auto(self, voice_options: dict) -> bool:
+        plan = self._edge_auto_plan(voice_options)
+        if not plan["tracks"]:
+            return False
+        if self.local_voice.running():
+            raise ValueError("Озвучка уже идёт. Дождитесь её окончания или остановите её.")
+        if self.voice_current is not None or self.voice_status in {"queued", "running"}:
+            raise ValueError("Очередь AI Studio уже работает. Дождитесь её окончания или остановите её.")
+        tracks = []
+        for code in plan["languages"]:
+            vid = plan["voices"][code]
+            build_items, load = self._edge_voice_track(code, vid, use_ready_text=bool(plan.get("use_ready_text")))
+            tracks.append((code, vid, build_items, load))
+        self._local_auto_stop.clear()
+        self._local_auto = {"status": "running", "message": "", "reported": False}
+        self.local_voice.start_tracks(tracks)
+
+        def watch_edge() -> None:
+            while self.local_voice.running():
+                if self._local_auto_stop.is_set():
+                    self.local_voice.stop()
+                time.sleep(0.5)
+            snap = self.local_voice.snapshot()
+            if snap.get("state") == "error":
+                self._local_auto.update(status="error", message=str(snap.get("error") or snap.get("message") or "ошибка"))
+            elif snap.get("state") == "stopped" or self._local_auto_stop.is_set():
+                self._local_auto["status"] = "stopped"
+            else:
+                self._local_auto["status"] = "done"
+
+        threading.Thread(target=watch_edge, name="edge-voice-auto", daemon=True).start()
+        return True
+
+    def start_edge_voice(self, options: dict) -> dict:
+        options = options or {}
+        use_ready_text = self._parse_use_ready_text(options)
+        raw = options.get("languages")
+        if raw is None:
+            if self.master_path.is_file():
+                _, parsed_scenes = load_master_prompt(self.master_path)
+                native_codes = native_narration_languages(parsed_scenes)
+            else:
+                native_codes = []
+            raw = native_codes if native_codes else [options.get("language") or "en"]
+        codes = list(dict.fromkeys(str(code).strip().casefold() for code in raw if str(code).strip()))
+        if not codes:
+            raise ValueError("Отметьте хотя бы один язык озвучки.")
+        chosen = dict(options.get("voices") or {})
+        rate = str(options.get("rate") or "+0%").strip() or "+0%"
+        if self.voice_current is not None or self.voice_status in {"queued", "running"}:
+            raise ValueError("Очередь AI Studio уже работает. Дождитесь её окончания или остановите её.")
+        tracks = []
+        selected_voices: dict[str, str] = {}
+        for code in codes:
+            voice_id = str(chosen.get(code) or (options.get("voice") if len(codes) == 1 else "") or "").strip()
+            voice_id = edge_tts_engine.validate_edge_voice(code, voice_id)
+            build_items, load = self._edge_voice_track(code, voice_id, use_ready_text=use_ready_text, rate=rate)
+            tracks.append((code, voice_id, build_items, load))
+            selected_voices[code] = voice_id
+        self.local_voice.start_tracks(tracks)
+        return {"status": "started", "languages": codes, "voices": selected_voices}
 
     def app_update_status(self, refresh: bool = False) -> dict:
         """Newest release from update_repo, cached for 5 minutes (GitHub allows 60 anonymous requests an hour)."""
@@ -3822,6 +4259,23 @@ class WebState:
             with target.open("wb") as destination:
                 shutil.copyfileobj(source, destination, length=1024 * 1024)
             return {"saved": target.name, "path": str(target), "size": size, "kind": "music"}
+        if kind == "flow_ref":
+            suffix = Path(filename).suffix.lower()
+            if suffix not in {".png", ".jpg", ".jpeg", ".webp"}:
+                raise ValueError("Референс персонажа должен быть изображением PNG, JPG или WebP.")
+            if size > MAX_FLOW_IMAGE_BYTES:
+                raise ValueError("Референс персонажа не должен превышать 24 МиБ.")
+            folder = self.project_dir / "render_assets"
+            folder.mkdir(parents=True, exist_ok=True)
+            for old in folder.glob("flow_character_ref_upload.*"):
+                old.unlink(missing_ok=True)
+            target = folder / f"flow_character_ref_upload{suffix}"
+            source.seek(0)
+            with target.open("wb") as destination:
+                shutil.copyfileobj(source, destination, length=1024 * 1024)
+            self.save_flow_ref_settings({"mode": "upload"})
+            self.jobs.log(f"Flow: референс персонажа загружен ({target.name}).")
+            return {"saved": target.name, "path": str(target), "size": size, "kind": "flow_ref", "reference": self.flow_reference_snapshot()}
         if kind == "outro":
             suffix = Path(filename).suffix.lower()
             if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}:
@@ -3856,7 +4310,23 @@ class WebState:
                 meta = {}
             meta.update({"name": self.current_name, "slug": self.current_slug, "master_source_name": self.master_source_name})
             meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            return {"saved": target.name, "source": self.master_source_name, "source_format": suffix[1:], "size": size, "kind": "master"}
+            detected_native: list[str] = []
+            try:
+                _, parsed_scenes = load_master_prompt(target)
+                detected_native = native_narration_languages(parsed_scenes)
+            except Exception:
+                detected_native = []
+            if detected_native:
+                langs_str = ", ".join(f"{language_name(c)} ({c.upper()})" for c in detected_native)
+                self.jobs.log(f"Мастер-промпт: автоматически определён готовый текст озвучки — {langs_str} (машинный перевод не требуется).")
+            return {
+                "saved": target.name,
+                "source": self.master_source_name,
+                "source_format": suffix[1:],
+                "size": size,
+                "kind": "master",
+                "native_languages": detected_native,
+            }
         if kind != "asset":
             raise ValueError("Неизвестный тип файла.")
         rel = _safe_relative(filename)
@@ -3920,22 +4390,40 @@ class WebState:
     # ----- automatic mode: Flow images -> AI Studio voice -> render (flowbatch/pipeline.py) -----
 
     def pipeline_plan(self, options: dict) -> dict:
+        flow_opts = dict(options.get("flow") or {})
+        if flow_opts:
+            self.save_flow_ref_settings(flow_opts)
         if not self.master_path.is_file():
             raise ValueError("Сначала загрузите мастер-промпт TXT или DOCX.")
-        _, scenes = load_master_prompt(self.master_path)
+        raw_master, scenes = load_master_prompt(self.master_path)
         if not scenes:
             raise ValueError("В мастер-промпте нет сцен.")
+        ref_cfg = self._load_flow_ref_settings()
+        if ref_cfg["mode"] == "upload" and self._active_flow_ref_path("upload") is None:
+            raise ValueError("Выбран режим «Загрузить референс персонажа», но файл референса ещё не загружен.")
         missing = set(match_scene_images(scenes, self.assets_dir))
         # 1.15.54: an active scene is one with a Flow prompt; a scene without one needs no photo.
         active = [scene for scene in scenes if str(scene.prompt or "").strip()]
         images_missing = sum(1 for scene in active if f"{scene.number:03d}" in missing)
+        if (
+            images_missing > 0
+            and ref_cfg["mode"] == "auto_first"
+            and self._active_flow_ref_path("auto_first") is None
+            and _image_prompt(extract_character_design_bible_prompt(raw_master))
+        ):
+            images_missing += 1
         needs_images = images_missing > 0
         voice_options = {key: value for key, value in dict(options.get("voice") or {}).items() if key != "plan_token"}
         needs_voice = False
         voice_tracks = voice_requests = 0
         voice_languages: list[str] = []
-        voice_engine = "local" if _voice_is_local(voice_options) else "ai"
-        if voice_engine == "local":
+        voice_engine = "edge" if _voice_is_edge(voice_options) else ("local" if _voice_is_local(voice_options) else "ai")
+        if voice_engine == "edge":
+            edge_plan = self._edge_auto_plan(voice_options)
+            voice_tracks = voice_requests = int(edge_plan["tracks"])
+            voice_languages = [code.upper() for code in edge_plan["languages"]]
+            needs_voice = voice_tracks > 0
+        elif voice_engine == "local":
             local = self._local_auto_plan(voice_options)
             voice_tracks = voice_requests = int(local["tracks"])
             voice_languages = [code.upper() for code in local["languages"]]
@@ -3974,12 +4462,13 @@ class WebState:
         """The one entry point for starting the automatic mode (browser button or Telegram /run)."""
         voice = {key: value for key, value in dict(data.get("voice") or {}).items() if key != "plan_token"}
         render = dict(data.get("render") or {})
-        plan = self.pipeline_plan({"voice": voice, "render": render})  # validates everything before anything starts
+        flow = dict(data.get("flow") or {})
+        plan = self.pipeline_plan({"voice": voice, "render": render, "flow": flow})  # validates everything before anything starts
         with self._settings_lock:
             settings = self._load_app_settings()
             auto = dict(settings.get("auto_settings") or {})
             confirm_signature = None
-            if plan["needs_voice"] and plan["voice_engine"] != "local":
+            if plan["needs_voice"] and plan["voice_engine"] not in {"local", "edge"}:
                 signature = _voice_signature(voice)
                 if data.get("voice_confirmed"):
                     confirm_signature = signature  # the plan was shown and accepted once for these settings
@@ -4032,11 +4521,12 @@ class WebState:
                 return (f"🖼 Фото: готово {len(flow['completed'])} из {total}\n"
                         f"⚠️ Ошибок {len(flow['errors'])}: сцены {numbers}")
             return f"🖼 Фото: готово {len(flow['completed'])} из {total} ✅"
-        if step == "voice" and plan.get("voice_engine") == "local":
+        if step == "voice" and plan.get("voice_engine") in {"local", "edge"}:
             languages = "/".join(plan.get("voice_languages") or []) or "—"
+            label = "Edge-TTS" if plan.get("voice_engine") == "edge" else "Chatterbox"
             if phase == "start":
-                return f"🎙 Озвучка на этом компьютере (Chatterbox): {plan.get('voice_tracks', 0)} дорожек ({languages})."
-            return "🎙 Озвучка на этом компьютере: готово ✅"
+                return f"🎙 Озвучка на этом компьютере ({label}): {plan.get('voice_tracks', 0)} дорожек ({languages})."
+            return f"🎙 Озвучка на этом компьютере ({label}): готово ✅"
         if step == "voice":
             if phase == "start":
                 self._seen_errors |= {key for key, _ in self._queue_error_rows("voice")}
@@ -4518,7 +5008,7 @@ class WebState:
     def pipeline_hint(self, step: str) -> str:
         if step == "images" and not self.flow_queue_snapshot().get("extension_connected"):
             return "Жду Chrome-расширение Google Flow. Откройте Flow в профиле Chrome, где установлено расширение."
-        if step == "voice" and (self._last_plan or {}).get("voice_engine") == "local":
+        if step == "voice" and (self._last_plan or {}).get("voice_engine") in {"local", "edge"}:
             return ""
         if step == "voice" and not self.voice_queue_snapshot().get("extension_connected"):
             return "Жду вкладку AI Studio с расширением FlowBatch. Откройте AI Studio в том же профиле Chrome."
@@ -4893,7 +5383,7 @@ def _is_local_origin(origin: str) -> bool:
 
 
 class FlowBatchHandler(BaseHTTPRequestHandler):
-    server_version = "FlowBatchLocal/1.16.5"
+    server_version = "FlowBatchLocal/1.16.6"
 
     @property
     def state(self) -> WebState:
@@ -5011,6 +5501,20 @@ class FlowBatchHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/flow/next":
             self._send_json(self.state.next_flow_prompt())
+            return
+        if parsed.path == "/api/flow/reference":
+            self._send_json({"ok": True, **self.state.flow_reference_payload()})
+            return
+        if parsed.path == "/api/flow/reference/preview":
+            active = self.state._active_flow_ref_path()
+            if active is None or not active.is_file():
+                self._send_json({"error": "Референс персонажа не загружен."}, 404)
+                return
+            mime = mimetypes.guess_type(active.name)[0] or "image/png"
+            self._send_bytes(active.read_bytes(), mime)
+            return
+        if parsed.path == "/api/edge-voice/voices":
+            self._send_json({"ok": True, **self.state.edge_voice_snapshot()})
             return
         if parsed.path == "/api/voice/status":
             self._send_json(self.state.voice_queue_snapshot(touch_extension=True))
@@ -5318,6 +5822,22 @@ class FlowBatchHandler(BaseHTTPRequestHandler):
                 return
             if parsed.path == "/api/local-voice/stop":
                 self._send_json({"ok": True, **self.state.stop_local_voice()})
+                return
+            if parsed.path == "/api/edge-voice/start":
+                data = self._read_json()
+                self._send_json({"ok": True, **self.state.start_edge_voice(data)})
+                return
+            if parsed.path == "/api/edge-voice/stop":
+                self._send_json({"ok": True, **self.state.stop_local_voice()})
+                return
+            if parsed.path == "/api/flow/reference/settings":
+                data = self._read_json()
+                self._send_json({"ok": True, "reference": self.state.save_flow_ref_settings(data)})
+                return
+            if parsed.path == "/api/flow/reference/clear":
+                data = self._read_json()
+                which = str(data.get("which") or "all").strip().lower()
+                self._send_json({"ok": True, "reference": self.state.clear_flow_reference(which)})
                 return
             if parsed.path == "/api/voice/plan":
                 data = self._read_json()
