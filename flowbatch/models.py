@@ -13,6 +13,7 @@ class SceneSpec:
     end_sec: float | None = None
     duration_sec: float | None = None
     narration: str = ""
+    narration_ru: str = ""
     source_line: int = 0
     warnings: list[str] = field(default_factory=list)
     image_path: Path | None = None
@@ -32,6 +33,7 @@ class SceneSpec:
             "duration_sec": self.resolved_duration,
             "prompt": self.prompt,
             "narration": self.narration,
+            "narration_ru": self.narration_ru,
             "image_path": str(self.image_path) if self.image_path else None,
             "audio_path": str(self.audio_path) if self.audio_path else None,
             "warnings": list(self.warnings),
@@ -60,9 +62,10 @@ class TimelinePlan:
         return self.total_frames / self.fps
 
 
-FRAMING_PRESETS = ("standard", "cinematic_tight", "dynamic_alternating")
+FRAMING_PRESETS = ("standard", "cinematic_tight", "dynamic_alternating", "ken_burns_alternating")
 FRAMING_PRESET_LABELS = {
     "standard": "Стандарт: плавный наезд (как раньше)",
+    "ken_burns_alternating": "Ken Burns: чередование плавного наезда (1.00→1.07) и отъезда (1.07→1.00)",
     "cinematic_tight": "Кинематографичный: плотный кадр, отъезд на каждой третьей сцене",
     "dynamic_alternating": "Динамичный: наезд, отъезд, панорама влево и вправо по очереди",
 }

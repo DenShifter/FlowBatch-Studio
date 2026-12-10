@@ -35,7 +35,8 @@ _NARRATION_FALLBACK_RE = re.compile(
     re.I,
 )
 _NARRATION_LABEL_RE = re.compile(
-    r"^\s*(?:narration|voice[- ]?over|озвучка)(?:\s+(?:excerpt|fragment|text))?(?:\s*\([^)]*\))?\s*[:：—-]\s*(?P<text>.*?)\s*$",
+    r"^\s*(?:narration|voice[- ]?over|озвучка)(?:\s+(?:excerpt|fragment|text))?"
+    r"(?:\s*\((?P<lang>[^)]*)\))?\s*[:：—-]\s*(?P<text>.*?)\s*$",
     re.I,
 )
 _NARRATION_BLOCK_END_RE = re.compile(
@@ -45,7 +46,19 @@ _NARRATION_BLOCK_END_RE = re.compile(
     r"текст на экране|on[- ]screen text|screen text|"
     r"narration|voice[- ]?over|озвучка|scene|сцена|"
     r"music|sound(?:\s+effects?)?|sfx"
-    r")\b(?:\s*\([^)]*\))?(?:\s*[-—–]\s*(?:english|en|английский|англ\.?)\s*)?\s*[:：—-]",
+    r")\b(?:\s*\([^)]*\))?(?:\s*[-—–]\s*(?:english|en|английский|англ\.?|russian|ru|русский|рус\.?)\s*)?\s*[:：—-]|\s*(?:#{1,6}\s*)?\d{1,2}\.\s+(?:полный\s+русский\s+текст\s+озвучки|расч[её]т\s+хронометража|последовательный\s+список\s+промптов|инструкци(?:я|и)\s+по\s+(?:генерации|монтажу)|финальный\s+контроль\s+качества|итоговые\b)",
+    re.I,
+)
+_FULL_RU_SECTION_HEADER_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:\*{1,2})?(?:\d{1,2}\s*[.)]\s*)?"
+    r"полный\s+русский\s+текст\s+озвучки\b.*$",
+    re.I,
+)
+_NEXT_MAJOR_SECTION_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:\*{1,2})?\d{1,2}\s*[.)]\s+"
+    r"(?:расч[её]т\s+хронометража|последовательный\s+список\s+промптов|"
+    r"инструкци(?:я|и)\s+по\s+(?:генерации|монтажу)|финальный\s+контроль\s+качества|"
+    r"итоговые\b|полный\s+(?:английский|english)\s+текст\b|[A-ZА-ЯЁ\s]{6,})",
     re.I,
 )
 
@@ -206,35 +219,129 @@ def _parse_header(line: str) -> _Header | None:
     return None
 
 
-def extract_narration(text: str) -> str:
-    """Extract narration from inline or multi-line production-package labels.
+def _normalize_label_lang(raw_lang: str | None) -> str:
+    tag = (raw_lang or "").strip().casefold()
+    if re.search(r"\b(?:ru|rus|russian|рус(?:ский)?)\b", tag):
+        return "ru"
+    if re.search(r"\b(?:en|eng|english|англ(?:ийский)?)\b", tag):
+        return "en"
+    return ""
 
-    Both ``Озвучка (EN): words here`` and the common heading/body form
-    ``Озвучка (EN):\\nwords on the following lines`` are supported. Collection
-    stops at the next known scene-section heading so visual prompts and editing
-    notes can never leak into TTS.
-    """
+
+def extract_narrations_by_language(text: str) -> dict[str, str]:
+    """Extract tagged (`Озвучка (EN):`, `Озвучка (RU):`) and untagged narration blocks from a scene."""
     lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    found: dict[str, str] = {}
     for index, line in enumerate(lines):
         labeled = _NARRATION_LABEL_RE.match(line)
         if not labeled:
             continue
+        lang_key = _normalize_label_lang(labeled.group("lang")) or "default"
         parts = [labeled.group("text").strip()] if labeled.group("text").strip() else []
         for candidate in lines[index + 1:]:
             stripped = candidate.strip()
-            if _NARRATION_BLOCK_END_RE.match(candidate):
+            if _NARRATION_BLOCK_END_RE.match(candidate) or _FULL_RU_SECTION_HEADER_RE.match(candidate):
                 break
             if not stripped:
                 continue
             parts.append(stripped)
         value = re.sub(r"\s+", " ", " ".join(parts)).strip().strip("“”\"'«»")
-        if value:
-            return value
+        if value and lang_key not in found:
+            found[lang_key] = value
 
-    match = _NARRATION_RE.search(text) or _NARRATION_FALLBACK_RE.search(text)
-    if not match:
-        return ""
-    return re.sub(r"\s+", " ", match.group("text")).strip().strip("“”\"'«»")
+    if not found:
+        match = _NARRATION_RE.search(text) or _NARRATION_FALLBACK_RE.search(text)
+        if match:
+            val = re.sub(r"\s+", " ", match.group("text")).strip().strip("“”\"'«»")
+            if val:
+                found["default"] = val
+    return found
+
+
+def extract_narration(text: str, *, language: str | None = None) -> str:
+    """Extract narration from inline or multi-line production-package labels.
+
+    Both ``Озвучка (EN): words here``, ``Озвучка (RU): слова здесь`` and multi-line forms
+    are supported. When ``language="ru"`` is requested, returns only an explicit RU block;
+    otherwise prefers EN/untagged narration and falls back to RU when the script is RU-only.
+    """
+    blocks = extract_narrations_by_language(text)
+    if language == "ru":
+        return blocks.get("ru", "")
+    if language == "en":
+        return blocks.get("en") or blocks.get("default", "")
+    return blocks.get("en") or blocks.get("default") or blocks.get("ru", "")
+
+
+def extract_full_russian_narration_block(text: str) -> tuple[str, dict[int, str]]:
+    """Extract section `5. ПОЛНЫЙ РУССКИЙ ТЕКСТ ОЗВУЧКИ` (plain paragraphs or scene-numbered lines).
+
+    Returns `(raw_full_text, scene_number_map)` where `scene_number_map` holds explicit `[Сцена N]` /
+    `Сцена N:` / `N.` markers if present; when paragraphs are unnumbered, callers map non-empty
+    paragraphs sequentially onto scenes lacking per-scene `Озвучка (RU):`.
+    """
+    lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    start_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if _FULL_RU_SECTION_HEADER_RE.match(line):
+            start_idx = idx + 1
+            break
+    if start_idx is None:
+        return "", {}
+
+    collected: list[str] = []
+    for line in lines[start_idx:]:
+        if _NEXT_MAJOR_SECTION_RE.match(line):
+            break
+        if re.match(r"^\s*[-=_]{8,}\s*$", line):
+            continue
+        collected.append(line)
+
+    raw_block = "\n".join(collected).strip()
+    if not raw_block:
+        return "", {}
+
+    numbered_map: dict[int, list[str]] = {}
+    current_num: int | None = None
+    scene_marker_re = re.compile(
+        r"^\s*(?:\[\s*)?(?:сцена|scene|кадр)?\s*#?\s*0*(?P<n>\d{1,6})\s*(?:\]|\)|\.|:|—|–|-)\s*(?P<rest>.*)$",
+        re.I,
+    )
+    for line in collected:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        m = scene_marker_re.match(stripped)
+        if m and (m.group("rest") or re.match(r"^\s*\[?\s*(?:сцена|scene)\b", stripped, re.I)):
+            current_num = int(m.group("n"))
+            rest = m.group("rest").strip().strip("“”\"'«»")
+            numbered_map.setdefault(current_num, [])
+            if rest:
+                numbered_map[current_num].append(rest)
+        elif current_num is not None:
+            numbered_map[current_num].append(stripped.strip("“”\"'«»"))
+
+    resolved_numbered = {
+        num: re.sub(r"\s+", " ", " ".join(parts)).strip()
+        for num, parts in numbered_map.items()
+        if " ".join(parts).strip()
+    }
+    return raw_block, resolved_numbered
+
+
+def _strip_trailing_summary_sections(text: str) -> tuple[str, str]:
+    """Split master text before `5. ПОЛНЫЙ РУССКИЙ ТЕКСТ ОЗВУЧКИ` so numbered paragraphs inside it
+    are never misparsed as extra scene headers (`1. ...`, `2. ...`)."""
+    lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for idx, line in enumerate(lines):
+        if _FULL_RU_SECTION_HEADER_RE.match(line):
+            return "\n".join(lines[:idx]), "\n".join(lines[idx:])
+    return "\n".join(lines), ""
+
+
+def has_native_russian_narration(scenes: list[SceneSpec]) -> bool:
+    """Return True when at least one scene carries explicit native Russian narration (`Озвучка (RU):` or block 5)."""
+    return any(bool(getattr(scene, "narration_ru", "").strip()) for scene in scenes)
 
 
 def parse_master_prompt(text: str) -> list[SceneSpec]:
@@ -244,9 +351,13 @@ def parse_master_prompt(text: str) -> list[SceneSpec]:
       SCENE 001 | 00:00–00:07 | 7 seconds
       1. scene_001.png | 00:00–00:07 | 7 sec
       001 — 7 sec
+    Also extracts native `Озвучка (RU):` and trailing `5. ПОЛНЫЙ РУССКИЙ ТЕКСТ ОЗВУЧКИ`.
     """
     normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
-    lines = normalized.split("\n")
+    scene_part, full_ru_tail = _strip_trailing_summary_sections(normalized)
+    raw_full_ru, numbered_full_ru = extract_full_russian_narration_block(full_ru_tail or normalized)
+
+    lines = scene_part.split("\n")
     headers: list[tuple[int, _Header]] = []
     for index, line in enumerate(lines):
         try:
@@ -257,12 +368,15 @@ def parse_master_prompt(text: str) -> list[SceneSpec]:
             headers.append((index, header))
 
     if not headers:
-        stripped = normalized.strip()
+        stripped = scene_part.strip() or normalized.strip()
         if not stripped:
             return []
         # A free-form prompt remains usable for a one-scene project; a duration is required
         # later before rendering, so the user gets an actionable validation message.
-        return [SceneSpec(number=1, prompt=stripped, source_line=1)]
+        blocks = extract_narrations_by_language(stripped)
+        nar_ru = blocks.get("ru") or numbered_full_ru.get(1) or raw_full_ru.strip()
+        nar_en = blocks.get("en") or blocks.get("default") or nar_ru
+        return [SceneSpec(number=1, prompt=stripped, narration=nar_en, narration_ru=nar_ru, source_line=1)]
 
     scenes: list[SceneSpec] = []
     for item_index, (line_index, header) in enumerate(headers):
@@ -288,6 +402,12 @@ def parse_master_prompt(text: str) -> list[SceneSpec]:
                     f"В строке указано {effective_duration:g} с, но по таймкодам выходит {range_duration:g} с; использованы таймкоды."
                 )
             effective_duration = range_duration
+
+        blocks = extract_narrations_by_language(body)
+        nar_ru = blocks.get("ru", "")
+        # Keep backward compatibility: scene.narration holds EN/untagged narration when present,
+        # or falls back to RU when the script provides only `Озвучка (RU):` / block 5.
+        nar_primary = blocks.get("en") or blocks.get("default") or nar_ru
         scenes.append(
             SceneSpec(
                 number=header.number,
@@ -295,7 +415,8 @@ def parse_master_prompt(text: str) -> list[SceneSpec]:
                 start_sec=header.start_sec,
                 end_sec=header.end_sec,
                 duration_sec=effective_duration,
-                narration=extract_narration(body),
+                narration=nar_primary,
+                narration_ru=nar_ru,
                 source_line=line_index + 1,
                 warnings=warnings,
             )
@@ -307,6 +428,45 @@ def parse_master_prompt(text: str) -> list[SceneSpec]:
         if scene.number in seen:
             raise ValueError(f"Номер сцены {scene.number} встречается больше одного раза.")
         seen.add(scene.number)
+
+    # Populate missing scene.narration_ru from `5. ПОЛНЫЙ РУССКИЙ ТЕКСТ ОЗВУЧКИ` when present.
+    if raw_full_ru:
+        if numbered_full_ru:
+            for scene in scenes:
+                if not scene.narration_ru and scene.number in numbered_full_ru:
+                    scene.narration_ru = numbered_full_ru[scene.number]
+                    if not scene.narration:
+                        scene.narration = scene.narration_ru
+        else:
+            # Unnumbered paragraphs in `5. ПОЛНЫЙ РУССКИЙ ТЕКСТ ОЗВУЧКИ`: split by blank lines (or lines if count matches)
+            paragraphs = [
+                re.sub(r"\s+", " ", chunk).strip().strip("“”\"'«»")
+                for chunk in re.split(r"\n\s*\n+", raw_full_ru)
+                if chunk.strip()
+            ]
+            active_scenes = [s for s in scenes if (s.resolved_duration is None or s.resolved_duration > 0)]
+            target_scenes = active_scenes if len(paragraphs) == len(active_scenes) else scenes
+            if len(paragraphs) != len(target_scenes):
+                single_lines = [
+                    line.strip().strip("“”\"'«»")
+                    for line in raw_full_ru.splitlines()
+                    if line.strip()
+                ]
+                if len(single_lines) == len(active_scenes):
+                    paragraphs, target_scenes = single_lines, active_scenes
+                elif len(single_lines) == len(scenes):
+                    paragraphs, target_scenes = single_lines, scenes
+            if len(paragraphs) == len(target_scenes):
+                for scene, para in zip(target_scenes, paragraphs):
+                    if not scene.narration_ru:
+                        scene.narration_ru = para
+                    if not scene.narration:
+                        scene.narration = para
+            elif len(scenes) == 1 and not scenes[0].narration_ru:
+                scenes[0].narration_ru = re.sub(r"\s+", " ", raw_full_ru).strip()
+                if not scenes[0].narration:
+                    scenes[0].narration = scenes[0].narration_ru
+
     return scenes
 
 
