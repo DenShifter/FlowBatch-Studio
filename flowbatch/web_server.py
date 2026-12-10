@@ -41,10 +41,17 @@ from .assets import (
 from .browser import capcut_upload, default_profile_dir, start_sign_in_window
 from .error_journal import ErrorJournal
 from .ffmpeg import FFmpegError, VIDEO_ENCODERS, check_ffmpeg, find_ffmpeg, validate_video_encoder
-from .prompt_parser import decode_master_text, extract_docx_text, load_master_prompt
+from .prompt_parser import (
+    decode_master_text,
+    extract_docx_text,
+    has_native_russian_narration,
+    load_master_prompt,
+)
 from .renderer import (
     DEFAULT_AUDIO_PAD_TAIL_SEC,
+    DEFAULT_CROSSFADE_SEC,
     DEFAULT_FALLBACK_SCENE_SEC,
+    DEFAULT_KEN_BURNS_ZOOM,
     RenderError,
     build_timeline_plan,
     render_project,
@@ -66,7 +73,15 @@ from . import word_align, updater
 from .updater import UpdateError
 from . import chatterbox_engine, chatterbox_profiles, local_tts
 from .local_tts import LocalVoiceError, LocalVoiceJob
-from .voice import DEFAULT_VOICE_DIRECTION, VOICE_MODEL_ID, VOICE_MODELS, VOICE_MODEL_IDS, VOICE_OPTIONS, add_random_short_pause_cues
+from .voice import (
+    DEFAULT_VOICE_DIRECTION,
+    VOICE_MODEL_ID,
+    VOICE_MODELS,
+    VOICE_MODEL_IDS,
+    VOICE_OPTIONS,
+    add_random_short_pause_cues,
+    clean_narration_for_tts,
+)
 
 UI_PATH = Path(__file__).resolve().parent.parent / "webui" / "index.html"
 MAX_UPLOAD_BYTES = 1_500 * 1024 * 1024
@@ -328,9 +343,10 @@ _METADATA_LINE = re.compile(
     re.I,
 )
 _END_DOCUMENT_SECTION = re.compile(
-    r"^\s*\d{1,2}\.\s+(?:расч[её]т хронометража|последовательный список промптов|"
-    r"инструкци(?:я|и) по генерации изображений|инструкци(?:я|и) по монтажу|"
-    r"финальный контроль качества|итоговые(?:\s+производственные)? показатели)\b",
+    r"^\s*\d{1,2}\.\s+(?:полный\s+русский\s+текст\s+озвучки|расч[её]т хронометража|"
+    r"последовательный список промптов|инструкци(?:я|и) по генерации изображений|"
+    r"инструкци(?:я|и) по монтажу|финальный контроль качества|"
+    r"итоговые(?:\s+производственные)? показатели)\b",
     re.I,
 )
 
@@ -748,6 +764,11 @@ class WebState:
             records = {}
         result: dict[int, str] = {}
         for scene in scenes:
+            if language == "ru":
+                native_ru = getattr(scene, "narration_ru", "").strip()
+                if native_ru:
+                    result[scene.number] = native_ru
+                    continue
             narration = scene.narration.strip()
             record = records.get(str(scene.number), {}) if isinstance(records, dict) else {}
             digest = hashlib.sha256(narration.encode("utf-8")).hexdigest()
@@ -757,12 +778,50 @@ class WebState:
                     result[scene.number] = translated
         return result
 
-    def _ensure_translated_narrations(self, scenes, language: str = "ru") -> dict[int, str]:
+    @staticmethod
+    def _parse_use_ready_text(options: dict | None) -> bool:
+        if not options:
+            return False
+        raw = options.get("use_ready_text", False)
+        if isinstance(raw, str):
+            return raw.strip().lower() in {"1", "true", "yes", "on", "native", "direct"}
+        return bool(raw)
+
+    def _script_has_native_russian(self, scenes: list | None = None) -> bool:
+        if scenes is None:
+            if not self.master_path.is_file():
+                return False
+            try:
+                _, scenes = load_master_prompt(self.master_path)
+            except Exception:
+                return False
+        return has_native_russian_narration(scenes or [])
+
+    def _ensure_translated_narrations(
+        self,
+        scenes,
+        language: str = "ru",
+        *,
+        use_ready_text: bool = False,
+    ) -> dict[int, str]:
         if not is_translated(language):
             raise TranslationError("Для английского перевод не нужен.")
         name = language_name(language)
         with self.translation_lock:
-            cached = self._load_cached_translations(scenes, language)
+            cached: dict[int, str] = {}
+            if language == "ru":
+                for scene in scenes:
+                    native_ru = getattr(scene, "narration_ru", "").strip()
+                    if native_ru:
+                        cached[scene.number] = native_ru
+            if use_ready_text:
+                for scene in scenes:
+                    if scene.number not in cached and scene.narration.strip():
+                        cached[scene.number] = scene.narration.strip()
+                return cached
+            loaded_cache = self._load_cached_translations(scenes, language)
+            for num, val in loaded_cache.items():
+                cached.setdefault(num, val)
             missing = [scene for scene in scenes if scene.narration.strip() and scene.number not in cached]
             if not missing:
                 return cached
@@ -1409,6 +1468,7 @@ class WebState:
         voice_queue = self.voice_queue_snapshot()
         scenes = []
         parse_error = ""
+        has_native_ru = False
         timeline_warnings: list[str] = []
         image_files = find_images(assets_dir)
         audio_files = find_audio_files(assets_dir)
@@ -1420,6 +1480,7 @@ class WebState:
         if master_exists:
             try:
                 _, parsed = load_master_prompt(master_path)
+                has_native_ru = has_native_russian_narration(parsed)
                 match_scene_images_from_paths(parsed, image_files)
                 match_scene_audio_from_paths(parsed, audio_files)
                 english_audio_paths = match_scene_audio_language_from_paths(parsed, audio_files, "en")
@@ -1430,7 +1491,8 @@ class WebState:
                 translated_narrations = self._load_cached_translations(parsed, "ru")
                 narration_by_language = {
                     code: self._load_cached_translations(parsed, code)
-                    for code in VOICE_LANGUAGES if is_translated(code) and self.translation_cache_path(code).is_file()
+                    for code in VOICE_LANGUAGES
+                    if is_translated(code) and (self.translation_cache_path(code).is_file() or (code == "ru" and has_native_ru))
                 }
                 audio_by_language = {code: match_scene_audio_language_from_paths(parsed, audio_files, code) for code in VOICE_LANGUAGES}
                 generated_by_language = {code: match_scene_audio_language_from_paths(parsed, generated_audio_files, code) for code in VOICE_LANGUAGES}
@@ -1516,7 +1578,13 @@ class WebState:
         return {
             "project": project,
             "projects": self.project_list(),
-            "master": {"loaded": master_exists, "filename": (self.master_source_name or master_path.name) if master_exists else "", "error": parse_error, "warnings": timeline_warnings},
+            "master": {
+                "loaded": master_exists,
+                "filename": (self.master_source_name or master_path.name) if master_exists else "",
+                "error": parse_error,
+                "warnings": timeline_warnings,
+                "has_native_ru": has_native_ru,
+            },
             "scenes": scenes,
             "assets": {
                 "path": str(assets_dir.resolve()),
@@ -2135,23 +2203,33 @@ class WebState:
             return normalize_languages(["en", "ru"])
         return ["en"]
 
-    @staticmethod
-    def _ensure_language_ready(code: str) -> None:
-        if code == "en" or is_language_installed(code):
+    def _ensure_language_ready(
+        self,
+        code: str,
+        *,
+        scenes: list | None = None,
+        use_ready_text: bool = False,
+    ) -> None:
+        if code == "en" or use_ready_text or is_language_installed(code):
+            return
+        if code == "ru" and self._script_has_native_russian(scenes):
             return
         raise ValueError(
             f"Пакет перевода для «{language_name(code)}» ещё не скачан. "
-            "Нажмите «Скачать» рядом с этим языком в настройках озвучки."
+            "Нажмите «Скачать» рядом с этим языком в настройках озвучки или включите режим готового текста без перевода."
         )
 
     def voice_language_catalog(self) -> dict:
         with self.language_lock:
             jobs = {code: dict(job) for code, job in self.language_jobs.items()}
+        native_ru = self._script_has_native_russian()
         rows = []
         for code, info in VOICE_LANGUAGES.items():
             job = jobs.get(code, {})
             if code == "en":
                 state, installed = "builtin", True
+            elif code == "ru" and native_ru and not is_language_installed(code):
+                state, installed = "native", True
             else:
                 installed = is_language_installed(code)
                 if job.get("state") == "downloading":
@@ -2167,6 +2245,7 @@ class WebState:
                 "name": info["name"],
                 "size": info.get("size") or "",
                 "installed": installed,
+                "native": bool(code == "ru" and native_ru),
                 "state": state,
                 "error": str(job.get("error") or "") if state == "error" else "",
             })
@@ -2259,15 +2338,26 @@ class WebState:
         direction = str(options.get("direction") or DEFAULT_VOICE_DIRECTION).strip()
         if len(direction) > 1200:
             raise ValueError("Инструкция для голоса слишком длинная (лимит 1200 символов).")
-        languages = self._voice_languages_from_options(options)
-        for code in languages:
-            self._ensure_language_ready(code)
+        use_ready_text = self._parse_use_ready_text(options)
         _, scenes = load_master_prompt(self.master_path)
         if not scenes:
             raise ValueError("В мастер-промпте нет сцен.")
+        native_ru_in_script = has_native_russian_narration(scenes)
+        if options.get("languages") is None and not options.get("translate_to_russian") and native_ru_in_script:
+            # Auto-detect native Russian script when caller didn't explicitly pick languages:
+            # if every narrated scene has only Russian text, default to ["ru"]; if bilingual, ["en", "ru"].
+            has_distinct_en = any(
+                scene.narration.strip() and scene.narration.strip() != getattr(scene, "narration_ru", "").strip()
+                for scene in scenes
+            )
+            languages = ["en", "ru"] if has_distinct_en else ["ru"]
+        else:
+            languages = self._voice_languages_from_options(options)
+        for code in languages:
+            self._ensure_language_ready(code, scenes=scenes, use_ready_text=use_ready_text)
         master_stat = self.master_path.stat()
         # English keeps the seed it always had; other languages add their codes to the seed material.
-        language_part = "0" if languages == ["en"] else "+".join(languages)
+        language_part = "0" if languages == ["en"] and not use_ready_text else "+".join(languages) + (":ready" if use_ready_text else "")
         seed_material = f"{self.current_slug}:{master_stat.st_size}:{master_stat.st_mtime_ns}:{voice_name}:{model}:{direction}:{language_part}"
         seed_base = int(hashlib.sha256(seed_material.encode("utf-8")).hexdigest()[:16], 16)
         batch_nonce = time.time_ns()
@@ -2305,8 +2395,16 @@ class WebState:
                 continue
             need = [scene for scene in eligible if scene.number in missing_by_language[code]]
             if need:
-                self.jobs.log(f"Готовлю перевод narration EN → {language_name(code)} (локально, пакет уже установлен).")
-                translated[code] = self._ensure_translated_narrations(need, code)
+                if code == "ru" and all(bool(getattr(s, "narration_ru", "").strip()) for s in need):
+                    self.jobs.log("Озвучка RU: обнаружен готовый русский текст в сценарии — этап машинного перевода пропущен.")
+                elif use_ready_text:
+                    self.jobs.log(f"Озвучка {language_name(code)}: включён режим «готовый текст без перевода» — автоперевод пропущен.")
+                else:
+                    self.jobs.log(f"Готовлю перевод narration EN → {language_name(code)} (локально, пакет уже установлен).")
+                if use_ready_text:
+                    translated[code] = self._ensure_translated_narrations(need, code, use_ready_text=True)
+                else:
+                    translated[code] = self._ensure_translated_narrations(need, code)
             else:
                 translated[code] = {}
 
@@ -2316,18 +2414,21 @@ class WebState:
             number = int(scene.number)
             if not any(number in missing_by_language[code] for code in languages):
                 continue
-            narration_en = scene.narration.strip()
+            narration_en = clean_narration_for_tts(scene.narration.strip()) or scene.narration.strip()
             track_texts = {}
             group_metrics = []
             for code in languages:
                 if number not in missing_by_language[code]:
                     continue
                 if code == "en":
-                    narration = narration_en
+                    raw_narration = scene.narration.strip()
                 else:
-                    narration = str(translated[code].get(number) or "").strip()
-                    if not narration:
+                    raw_narration = str(translated[code].get(number) or "").strip()
+                    if not raw_narration:
                         raise TranslationError(f"Не найден перевод ({language_name(code)}) narration для сцены {number:03d}.")
+                narration = clean_narration_for_tts(raw_narration)
+                if not narration:
+                    raise ValueError(f"После очистки технических ремарок в скобках текст озвучки сцены {number:03d} оказался пустым.")
                 seed = f"{seed_base}:{number}:{code}"
                 speech_text = narration if model.startswith("gemini-3.8-") else add_random_short_pause_cues(narration, seed=seed)
                 track_texts[code] = {
@@ -2450,6 +2551,7 @@ class WebState:
 
     def local_voice_snapshot(self) -> dict:
         profiles = self.chatterbox_store().list()
+        native_ru = self._script_has_native_russian()
         languages = []
         for code in VOICE_LANGUAGES:
             if code not in chatterbox_profiles.CHATTERBOX_LANGUAGES:
@@ -2466,7 +2568,7 @@ class WebState:
                 "voices": voices,
                 "default": voices[0]["key"] if voices else None,
                 "translated": translated,
-                "package_ready": (not translated) or is_language_installed(code),
+                "package_ready": (not translated) or is_language_installed(code) or (code == "ru" and native_ru),
             })
         return {
             "engine": "chatterbox",
@@ -2505,7 +2607,7 @@ class WebState:
         path = self.chatterbox_store().reference_path(profile_id)
         return {"audio": "data:audio/wav;base64," + base64.b64encode(path.read_bytes()).decode("ascii")}
 
-    def _local_voice_problem(self, code: str, voice_key: str) -> str:
+    def _local_voice_problem(self, code: str, voice_key: str, *, use_ready_text: bool = False) -> str:
         """Why Chatterbox cannot voice this language right now, or '' when it can."""
         if code not in VOICE_LANGUAGES or code not in chatterbox_profiles.CHATTERBOX_LANGUAGES:
             return f"«{language_name(code)}» не озвучивается на этом компьютере. Уберите язык или озвучьте его в Google AI Studio."
@@ -2514,7 +2616,9 @@ class WebState:
         profiles = {item["id"] for item in self.chatterbox_store().list() if item.get("language") == code}
         if voice_key not in profiles:
             return f"Для языка «{language_name(code)}» нет голоса. Создайте профиль голоса выше."
-        if is_translated(code) and not is_language_installed(code):
+        if is_translated(code) and not use_ready_text and not is_language_installed(code):
+            if code == "ru" and self._script_has_native_russian():
+                return ""
             return f"Пакет перевода для «{language_name(code)}» ещё не скачан. Нажмите «Скачать» рядом с этим языком в настройках озвучки."
         return ""
 
@@ -2522,12 +2626,24 @@ class WebState:
         profiles = sorted(item["id"] for item in self.chatterbox_store().list() if item.get("language") == code)
         return profiles[0] if profiles else ""
 
-    def _local_voice_track(self, code: str, voice_key: str, session=None, only_numbers=None):
+    def _local_voice_track(
+        self,
+        code: str,
+        voice_key: str,
+        session=None,
+        only_numbers=None,
+        *,
+        use_ready_text: bool = False,
+    ):
         """(build_items, load) for one language. Raises ValueError when Chatterbox cannot voice it.
 
         1.16.0: `only_numbers` limits the track to those scenes; only their missing narrations are translated.
         """
-        problem = self._local_voice_problem(code, voice_key)
+        problem = (
+            self._local_voice_problem(code, voice_key, use_ready_text=True)
+            if use_ready_text
+            else self._local_voice_problem(code, voice_key)
+        )
         if problem:
             raise ValueError(problem)
         if not self.master_path.is_file():
@@ -2545,8 +2661,17 @@ class WebState:
             if is_translated(code):
                 need = [scene for scene in scope if scene.narration.strip() and scene.number not in existing]
                 if need:
-                    self.local_voice.report(f"Готовлю перевод narration → {language_name(code)}…")
-                    translated = self._ensure_translated_narrations(need, code)
+                    if code == "ru" and all(bool(getattr(s, "narration_ru", "").strip()) for s in need):
+                        self.local_voice.report("Использую готовый русский текст озвучки без перевода…")
+                    elif use_ready_text:
+                        self.local_voice.report("Использую готовый текст озвучки без перевода…")
+                    else:
+                        self.local_voice.report(f"Готовлю перевод narration → {language_name(code)}…")
+                    translated = (
+                        self._ensure_translated_narrations(need, code, use_ready_text=True)
+                        if use_ready_text
+                        else self._ensure_translated_narrations(need, code)
+                    )
 
             def text_for(scene):
                 if code == "en":
@@ -2571,6 +2696,7 @@ class WebState:
         """Automatic mode on this computer: languages that still need tracks, and the voice each one uses."""
         if not self.master_path.is_file():
             raise ValueError("Сначала загрузите мастер-промпт TXT или DOCX.")
+        use_ready_text = self._parse_use_ready_text(voice_options)
         _, scenes = load_master_prompt(self.master_path)
         codes = self._voice_languages_from_options(voice_options)
         audio_files = find_audio_files(self.assets_dir)
@@ -2593,7 +2719,11 @@ class WebState:
             if not items:
                 continue
             voice_key = self._local_default_voice(code)
-            problem = self._local_voice_problem(code, voice_key)
+            problem = (
+                self._local_voice_problem(code, voice_key, use_ready_text=True)
+                if use_ready_text
+                else self._local_voice_problem(code, voice_key)
+            )
             if problem:
                 problems.append(problem)
                 continue
@@ -2608,6 +2738,7 @@ class WebState:
             "per_language": per_language,
             "voices": voices,
             "warnings": warnings,
+            "use_ready_text": use_ready_text,
         }
 
     def _start_local_auto(self, voice_options: dict) -> bool:
@@ -2633,7 +2764,9 @@ class WebState:
                 return
             voice_key = plan["voices"][code]
             try:
-                build_items, load = self._local_voice_track(code, voice_key)
+                build_items, load = self._local_voice_track(
+                    code, voice_key, use_ready_text=bool(plan.get("use_ready_text"))
+                )
                 self.local_voice.start(language=code, voice_key=voice_key, build_items=build_items, load=load)
             except Exception as exc:
                 self._local_auto.update(status="error", message=str(exc))
@@ -2665,10 +2798,13 @@ class WebState:
         session = chatterbox_engine.ChatterboxSession(self.workspace, progress=self.local_voice.report)
         session.cancel_event = self._local_voice_cancel
         tracks = []
+        use_ready_text = self._parse_use_ready_text(options)
         for code in codes:
             voice_key = str(chosen.get(code) or (options.get("voice") if len(codes) == 1 else "") or "").strip()
             voice_key = voice_key or self._local_default_voice(code)
-            build_items, load = self._local_voice_track(code, voice_key, session)  # refuses before anything starts
+            build_items, load = self._local_voice_track(
+                code, voice_key, session, use_ready_text=use_ready_text
+            )  # refuses before anything starts
             tracks.append((code, voice_key, build_items, load))
         self.local_voice.start_tracks(tracks, close=session.unload)
         return {"status": "started", "languages": codes}
@@ -4499,26 +4635,44 @@ class WebState:
                         + "; ".join(pieces)
                         + ". Сначала создайте озвучку на эти языки в очереди AI Studio."
                     )
+            use_ready_text = self._parse_use_ready_text(options)
             per_language: dict[str, dict] = {}
             for code in render_languages:
                 if english_only:
                     # Single-language render keeps the original matching (also accepts untagged legacy files).
+                    cleaned_en = [
+                        replace(scene, narration=clean_narration_for_tts(scene.narration) or scene.narration)
+                        for scene in scenes
+                    ]
                     per_language[code] = {
                         "audio": match_scene_audio(scenes, assets),
-                        "scenes": self._silence_voice_scenes(scenes, silenced_by_code[code]),
+                        "scenes": self._silence_voice_scenes(cleaned_en, silenced_by_code[code]),
                     }
                     continue
                 audio_map = audio_maps[code]
                 if code == "en":
-                    rendered_scenes = scenes
+                    rendered_scenes = [
+                        replace(scene, narration=clean_narration_for_tts(scene.narration) or scene.narration)
+                        for scene in scenes
+                    ]
                 else:
-                    narrations = self._ensure_translated_narrations(
-                        [scene for scene in active_voice_scenes if scene.number not in silenced_by_code[code]], code
+                    narrations = (
+                        self._ensure_translated_narrations(
+                            [scene for scene in active_voice_scenes if scene.number not in silenced_by_code[code]],
+                            code,
+                            use_ready_text=True,
+                        )
+                        if use_ready_text
+                        else self._ensure_translated_narrations(
+                            [scene for scene in active_voice_scenes if scene.number not in silenced_by_code[code]],
+                            code,
+                        )
                     )
                     rendered_scenes = [
                         replace(
                             scene,
-                            narration=narrations.get(scene.number, scene.narration),
+                            narration=clean_narration_for_tts(narrations.get(scene.number, scene.narration))
+                            or narrations.get(scene.number, scene.narration),
                             audio_path=audio_map.get(scene.number),
                         )
                         for scene in scenes
@@ -4739,7 +4893,7 @@ def _is_local_origin(origin: str) -> bool:
 
 
 class FlowBatchHandler(BaseHTTPRequestHandler):
-    server_version = "FlowBatchLocal/1.16.4"
+    server_version = "FlowBatchLocal/1.16.5"
 
     @property
     def state(self) -> WebState:

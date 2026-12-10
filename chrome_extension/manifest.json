@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FlowBatch Studio — Flow & AI Studio",
-  "version": "1.16.18",
+  "version": "1.16.19",
   "description": "Starts and stops Flow/TTS queues from visible service tabs, automates scene prompts, switches tabs for the automatic mode, and supports operator-confirmed Google account selection.",
   "permissions": [
     "storage",

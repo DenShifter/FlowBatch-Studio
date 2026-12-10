@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from . import process_registry
+from .voice import clean_narration_for_tts
 
 PIPER_PACKAGE = "piper-tts"
 REQUIREMENTS_FILE = "requirements-local-tts.txt"
@@ -505,7 +506,7 @@ def scene_items(
         duration = getattr(scene, "resolved_duration", None)
         if duration is not None and duration <= 0:
             continue
-        text = str(text_for(scene) or "").strip()
+        text = clean_narration_for_tts(str(text_for(scene) or ""))
         if not text:
             continue
         items.append((number, text, Path(target_root) / f"{number:03d}.wav"))

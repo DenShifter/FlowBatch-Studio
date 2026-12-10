@@ -415,10 +415,10 @@ def test_release_versions_are_consistent_across_app_extension_and_ui():
 
     manifest = json.loads((PROJECT_ROOT / "chrome_extension" / "manifest.json").read_text(encoding="utf-8"))
     ui = WEB_UI.read_text(encoding="utf-8")
-    assert flowbatch.__version__ == "1.16.4"
+    assert flowbatch.__version__ == "1.16.5"
     assert web_server.FlowBatchHandler.server_version == f"FlowBatchLocal/{flowbatch.__version__}"
     assert f"<span>v{flowbatch.__version__}</span>" in ui
-    assert manifest["version"] == "1.16.18"
+    assert manifest["version"] == "1.16.19"
 
 
 def test_quota_modal_is_reported_as_quota_with_the_model_to_change():
