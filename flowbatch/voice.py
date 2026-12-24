@@ -64,14 +64,14 @@ _ABBREVIATIONS = {
 _SQUARE_BRACKET_REMARK_RE = re.compile(r"\[[^\]]{1,160}\]")
 _ITALIC_PAREN_RE = re.compile(r"\(\s*[*_]+[^()]{1,200}?[*_]+\s*\)")
 _STAGE_REMARK_PAREN_RE = re.compile(
-    r"\(\s*(?:пауз[аы]|вдох|выдох|тихо|громко|ш[её]пот\w*|медленно|быстро|торжественно|драматично|"
-    r"улыбаясь|вздыхает|смех|кашель|музыка\b|sfx\b|fx\b|pause\b|beat\b|whisper\w*|sigh\w*|laugh\w*|"
+    r"\(\s*(?:пауз[аы]|вдох|вдих|выдох|видих|тихо|громко|голосно|ш[её]пот\w*|пошепки|медленно|повільно|быстро|швидко|торжественно|урочисто|драматично|"
+    r"улыбаясь|усміхаючись|вздыхает|зітхає|смех|сміх|кашель|музыка\b|музика\b|sfx\b|fx\b|pause\b|beat\b|whisper\w*|sigh\w*|laugh\w*|"
     r"fluister\w*|zucht\w*|rustig|langzaam|plechtig|pauze\b|"
     r"fl[uü]ster\w*|seufz\w*|leise|langsam|feierlich|dramatisch|"
-    r"лат\.|англ\.|греч\.|фр\.|нем\.|ит\.|исп\.|нидерл\.|голл\.|прим\.|lat\.|lit\.|note\b)[^()]{0,160}\)",
+    r"лат\.|англ\.|греч\.|грец\.|фр\.|нем\.|нім\.|ит\.|іт\.|исп\.|ісп\.|нидерл\.|нідерл\.|голл\.|укр\.|прим\.|lat\.|lit\.|note\b)[^()]{0,160}\)",
     re.I,
 )
-_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁёЄєІіЇїҐґ]")
 _LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 
 

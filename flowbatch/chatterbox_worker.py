@@ -29,6 +29,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
 
 from flowbatch.chatterbox_profiles import stress_to_accent  # noqa: E402  (standard library only)
+from flowbatch.tts_normalizer import normalize_text_for_tts  # noqa: E402
 
 FAKE = os.environ.get("FLOWBATCH_CHATTERBOX_FAKE") == "1"
 # Half precision for the speech-token model on NVIDIA: about half the video memory and much faster on a 4 GB card.
@@ -164,13 +165,19 @@ class Engine:
         return device
 
     def prepare_stress(self) -> None:
-        """Load ruaccent now, before the first scene. On the first run it downloads its models."""
+        """Load ruaccent with its full stress dictionary (`accents.json.gz`), homograph resolver, and `ё` restorer."""
         if FAKE or self.stresser is not None:
             return
         from ruaccent import RUAccent
 
         accent = RUAccent()
-        accent.load(omograph_model_size="turbo3.1", use_dictionary=False, tiny_mode=False)
+        try:
+            # v1.16.7: `use_dictionary=True` enables ruaccent's full Russian stress dictionary
+            # (`accents.json.gz` + `omographs.json.gz` + `yo_words.json.gz`) so scripts without manual
+            # stress marks get exact dictionary stress instead of neural guessing.
+            accent.load(omograph_model_size="turbo3.1", use_dictionary=True, tiny_mode=False)
+        except Exception:  # noqa: BLE001 - offline cache fallback if full dictionary has not been downloaded yet
+            accent.load(omograph_model_size="turbo3.1", use_dictionary=False, tiny_mode=False)
         self.stresser = accent
 
     def _stress(self, text: str) -> str:
@@ -178,6 +185,7 @@ class Engine:
         return self.stresser.process_all(text)
 
     def synth(self, text: str, language: str, reference: str, path: str) -> float:
+        text = normalize_text_for_tts(text, language=language)
         if language == "ru" and not FAKE:
             text = stress_to_accent(self._stress(text))
         if FAKE:

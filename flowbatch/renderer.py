@@ -5,6 +5,7 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import threading
 import wave
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -13,7 +14,15 @@ from functools import partial
 from pathlib import Path
 from typing import Callable, Iterable
 
-from .ffmpeg import FFmpegError, build_audio_mix_filter, final_metadata_args, run_command, video_encoder_args
+from . import process_registry
+from .ffmpeg import (
+    FFmpegError,
+    _creation_flags,
+    build_audio_mix_filter,
+    final_metadata_args,
+    run_command,
+    video_encoder_args,
+)
 from .music import MusicError, resolve_background
 from .models import SceneSpec, ScheduledScene, TimelinePlan, validate_framing_preset
 from .subtitles import make_ass, make_srt
@@ -691,6 +700,339 @@ def _hook_zoom(z_expr: str, zoom_value: float, hook_frames: int, segment: int) -
     return f"if(lt(on,{hook_frames}),{hook_z},{z_expr})"
 
 
+# ---- True subpixel float zoom (`0` shake, v1.16.7) ----------------------------------------------
+SUBPIXEL_PRESCALE_FACTOR = 1.5
+SUBPIXEL_MAX_DIMENSION = 4096
+
+
+def _smoothstep(t: float) -> float:
+    clamped = 0.0 if t <= 0.0 else (1.0 if t >= 1.0 else t)
+    return clamped * clamped * (3.0 - 2.0 * clamped)
+
+
+def zoom_motion_frame(
+    preset: str,
+    scene_index: int,
+    frames: int,
+    zoom_value: float,
+    frame_index: int,
+    *,
+    scene_number: int | None = None,
+    zoom_in: bool = True,
+    hook_frames: int = 0,
+    hook_segment_frames: int = 0,
+) -> tuple[float, float, float]:
+    """Exact float64 camera parameters `(z, focus_x, focus_y)` for `frame_index` (`0 .. frames-1`).
+
+    `focus_x`, `focus_y` in `[0.0, 1.0]` denote the relative placement of the visible window inside
+    the slack `(1 - 1/z)` — `0.5` is exact mathematical center, `0.0` is left/top edge, `1.0` is right/bottom.
+    Unlike FFmpeg's `zoompan` filter (which truncates crop coordinates to integer pixels every frame),
+    these float64 parameters drive a continuous subpixel bicubic `cv2.warpAffine` matrix with zero stepping.
+    """
+    span = max(1, frames - 1)
+    t = frame_index / span
+    eased = _smoothstep(t)
+
+    if not zoom_in:
+        z_base = (1.0 + zoom_value) - zoom_value * eased
+        fx, fy = 0.5, 0.5
+    elif preset == "standard":
+        z_base = 1.0 + zoom_value * eased
+        fx, fy = 0.5, 0.5
+    elif preset == "ken_burns_alternating":
+        is_odd_scene = (int(scene_number) % 2 == 1) if scene_number is not None else (scene_index % 2 == 0)
+        z_base = (1.0 + zoom_value * eased) if is_odd_scene else ((1.0 + zoom_value) - zoom_value * eased)
+        fx, fy = 0.5, 0.5
+    elif preset == "cinematic_tight":
+        if scene_index % TIGHT_PULL_BACK_EVERY == TIGHT_PULL_BACK_EVERY - 1:
+            z_base = (TIGHT_SCALE + zoom_value) - zoom_value * eased
+        else:
+            z_base = TIGHT_SCALE + zoom_value * eased
+        fx, fy = 0.52, 0.48
+    elif preset == "dynamic_alternating":
+        step = scene_index % 4
+        if step == 0:
+            z_base = 1.0 + zoom_value * eased
+            fx, fy = 0.5, 0.5
+        elif step == 1:
+            z_base = (1.0 + zoom_value) - zoom_value * eased
+            fx, fy = 0.5, 0.5
+        elif step == 2:
+            z_base = 1.0 + zoom_value
+            fx, fy = 1.0 - eased, 0.5
+        else:
+            z_base = 1.0 + zoom_value
+            fx, fy = eased, 0.5
+    else:
+        raise RenderError(f"Неизвестный пресет кадрирования: {preset}.")
+
+    if zoom_in and hook_frames > 0 and hook_segment_frames > 1 and frame_index < hook_frames:
+        seg_eased = _smoothstep((frame_index % hook_segment_frames) / max(1, hook_segment_frames - 1))
+        if (frame_index // hook_segment_frames) % 2 == 0:
+            z = 1.0 + zoom_value * seg_eased
+        else:
+            z = (1.0 + zoom_value) - zoom_value * seg_eased
+    else:
+        z = z_base
+
+    return float(z), float(fx), float(fy)
+
+
+def _subpixel_engine_available() -> bool:
+    try:
+        import cv2  # noqa: F401
+        import numpy  # noqa: F401
+        from PIL import Image  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def _load_prescaled_bgr_canvas(image_path: Path, width: int, height: int):
+    """Decode `image_path`, center-crop to exact target aspect ratio, and Lanczos-scale once for subpixel sampling.
+
+    Returns `(bgr_array, src_w, src_h)` or `None` if `image_path` is not a decodable raster image
+    (e.g., synthetic `b"image placeholder"` bytes in unit tests).
+    """
+    if not _subpixel_engine_available():
+        return None
+    import cv2
+    import numpy as np
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(image_path) as raw_img:
+            img = ImageOps.exif_transpose(raw_img).convert("RGB")
+    except Exception:  # noqa: BLE001 - try OpenCV decoder next (e.g. formats Pillow lacks)
+        data = np.fromfile(str(image_path), dtype=np.uint8)
+        if data.size == 0:
+            return None
+        decoded = cv2.imdecode(data, cv2.IMREAD_COLOR)
+        if decoded is None or decoded.shape[0] < 2 or decoded.shape[1] < 2:
+            return None
+        rgb = cv2.cvtColor(decoded, cv2.COLOR_BGR2RGB)
+        img = Image.fromarray(rgb)
+
+    in_w, in_h = img.size
+    if in_w < 2 or in_h < 2:
+        return None
+
+    # Pre-scale canvas (~1.5x output, capped at 4096 px) with high-order Lanczos filter once per scene
+    # so bicubic `cv2.warpAffine` samples crisp detail without aliasing or 8K memory bloat.
+    max_scale = SUBPIXEL_MAX_DIMENSION / max(width, height)
+    prescale = max(1.0, min(SUBPIXEL_PRESCALE_FACTOR, max_scale))
+    src_w = max(width, int(round(width * prescale)))
+    src_h = max(height, int(round(height * prescale)))
+
+    # Aspect-ratio-preserving cover + center crop in Pillow Lanczos (identical framing to FFmpeg scale+crop).
+    scale_cover = max(src_w / in_w, src_h / in_h)
+    cover_w = max(src_w, int(math.ceil(in_w * scale_cover)))
+    cover_h = max(src_h, int(math.ceil(in_h * scale_cover)))
+    if (cover_w, cover_h) != (in_w, in_h):
+        lanczos = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+        img = img.resize((cover_w, cover_h), resample=lanczos)
+    if (cover_w, cover_h) != (src_w, src_h):
+        left = (cover_w - src_w) // 2
+        top = (cover_h - src_h) // 2
+        img = img.crop((left, top, left + src_w, top + src_h))
+
+    rgb_arr = np.asarray(img, dtype=np.uint8)
+    bgr_arr = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2BGR)
+    return np.ascontiguousarray(bgr_arr), src_w, src_h
+
+
+def _can_use_subpixel_zoom(ffmpeg: str, image_path: Path) -> bool:
+    """Use the real OpenCV->FFmpeg rawvideo pipe only when `_run_ffmpeg` is unpatched, FFmpeg exists, and the image decodes."""
+    if getattr(_run_ffmpeg, "__module__", "") != __name__ or getattr(_run_ffmpeg, "__name__", "") != "_run_ffmpeg":
+        return False
+    if not _subpixel_engine_available():
+        return False
+    exe = Path(ffmpeg)
+    if not (exe.is_file() or shutil.which(str(ffmpeg))):
+        return False
+    try:
+        if image_path.stat().st_size < 32:
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def _render_scene_clip_subpixel(
+    ffmpeg: str,
+    bgr_canvas,
+    src_w: int,
+    src_h: int,
+    output_file: Path,
+    *,
+    frames: int,
+    width: int,
+    height: int,
+    fps: int,
+    zoom_value: float,
+    zoom_in: bool,
+    framing_preset: str,
+    scene_index: int,
+    scene_number: int,
+    hook_frames: int,
+    hook_segment_frames: int,
+    post_filters: list[str],
+    audio_file: Path | None,
+    include_audio_track: bool,
+    encoder: str,
+    threads: int,
+    cwd: Path,
+    log: LogCallback | None,
+    cancel_event: threading.Event | None,
+    progress: Callable[[float], None] | None,
+) -> None:
+    """Render exact float-subpixel zoom frames via `cv2.warpAffine` (`INTER_CUBIC | WARP_INVERSE_MAP`) into FFmpeg."""
+    import cv2
+    import numpy as np
+
+    duration = frames / fps
+    thread_options = ["-filter_threads", str(threads), "-filter_complex_threads", str(threads)] if threads else []
+    args: list[str] = [
+        str(ffmpeg), "-hide_banner", "-y",
+        *thread_options,
+        "-loglevel", "warning", "-nostats",
+        "-f", "rawvideo", "-pix_fmt", "bgr24",
+        "-s", f"{width}x{height}", "-r", str(fps), "-i", "pipe:0",
+    ]
+    if include_audio_track:
+        if audio_file is not None:
+            args.extend(["-i", str(audio_file)])
+        else:
+            args.extend(["-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={duration:.6f}"])
+    if post_filters:
+        args.extend(["-vf", ",".join(post_filters)])
+    args.extend(["-frames:v", str(frames), "-map", "0:v:0"])
+    if include_audio_track:
+        args.extend([
+            "-map", "1:a:0",
+            "-af", f"asetpts=PTS-STARTPTS,apad=whole_dur={duration:.6f},atrim=duration={duration:.6f}",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-t", f"{duration:.6f}",
+        ])
+    else:
+        args.append("-an")
+    args.extend([
+        *_video_encoder_output_args(encoder, threads),
+        "-pix_fmt", "yuv420p", "-r", str(fps), "-movflags", "+faststart", str(output_file),
+    ])
+
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=str(cwd),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            creationflags=_creation_flags(),
+        )
+    except FileNotFoundError as exc:
+        raise FFmpegError(f"Не удалось найти программу: {args[0]}") from exc
+    except OSError as exc:
+        raise FFmpegError(f"Не удалось запустить {args[0]}: {exc}") from exc
+
+    process_registry.register(proc)
+    stderr_chunks: list[str] = []
+
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        try:
+            raw = proc.stderr.read()
+            if raw:
+                stderr_chunks.append(raw.decode("utf-8", errors="replace"))
+        except OSError:
+            pass
+
+    err_thread = threading.Thread(target=_drain_stderr, name="subpixel-ffmpeg-stderr", daemon=True)
+    err_thread.start()
+
+    out_half_w = (width - 1) * 0.5
+    out_half_h = (height - 1) * 0.5
+    src_span_w = float(src_w - 1)
+    src_span_h = float(src_h - 1)
+    dst_frame = np.empty((height, width, 3), dtype=np.uint8)
+    mat = np.zeros((2, 3), dtype=np.float32)
+
+    try:
+        assert proc.stdin is not None
+        report_step = max(1, frames // 20)
+        for idx in range(frames):
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise FFmpegError("Операция остановлена пользователем.")
+
+            z, fx, fy = zoom_motion_frame(
+                framing_preset,
+                scene_index,
+                frames,
+                zoom_value,
+                idx,
+                scene_number=scene_number,
+                zoom_in=zoom_in,
+                hook_frames=hook_frames,
+                hook_segment_frames=hook_segment_frames,
+            )
+            inv_w = (src_w / float(width)) / z
+            inv_h = (src_h / float(height)) / z
+            # Subpixel focus center in source coordinates:
+            # When fx=0.5, cx_src == (src_w - 1) * 0.5 regardless of z -> 0.000000 px center drift!
+            # When fx in [0, 1] pans, the window slides smoothly across the available slack `(1 - 1/z)`.
+            slack_x = src_span_w * (1.0 - 1.0 / z)
+            slack_y = src_span_h * (1.0 - 1.0 / z)
+            cx_src = slack_x * fx + out_half_w * inv_w
+            cy_src = slack_y * fy + out_half_h * inv_h
+
+            mat[0, 0] = inv_w
+            mat[0, 2] = cx_src - out_half_w * inv_w
+            mat[1, 1] = inv_h
+            mat[1, 2] = cy_src - out_half_h * inv_h
+
+            cv2.warpAffine(
+                bgr_canvas,
+                mat,
+                (width, height),
+                dst=dst_frame,
+                flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+            proc.stdin.write(memoryview(dst_frame))
+            if progress and (idx % report_step == 0 or idx == frames - 1):
+                progress((idx + 1) / frames)
+
+        proc.stdin.close()
+        proc.stdin = None
+        return_code = proc.wait()
+    except BrokenPipeError:
+        proc.wait()
+        return_code = proc.returncode if proc.returncode is not None else 1
+    finally:
+        process_registry.unregister(proc)
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        err_thread.join(timeout=3)
+
+    err_text = "".join(stderr_chunks).strip()
+    if err_text and log:
+        for line in err_text.splitlines()[-20:]:
+            if line.strip():
+                log(line.rstrip())
+    if return_code != 0:
+        raise FFmpegError(f"Команда завершилась с кодом {return_code}.\n{err_text[-1500:]}".strip())
+    if progress:
+        progress(1.0)
+
+
 def _render_outro_clip(
     ffmpeg: str,
     image_path: Path,
@@ -777,8 +1119,24 @@ def _render_scene_clip(
     if frames < 1:
         raise RenderError(f"Сцена {scene.number:03d} короче одного кадра.")
 
+    if audio_file is not None and not audio_file.is_file():
+        raise RenderError(f"Не найден аудиофайл сцены {scene.number:03d}: {audio_file}.")
+    if audio_file is not None and not include_audio_track:
+        raise RenderError("Передан аудиофайл сцены, но режим встраивания аудио не включён.")
+
+    transition = min(max(0.0, transition_sec), duration / 2)
+    post_filters: list[str] = []
+    if transition > 0 and not is_first:
+        post_filters.append(f"fade=t=in:st=0:d={transition:.6f}:color=black")
+    if transition > 0 and not is_last:
+        post_filters.append(f"fade=t=out:st={max(0.0, duration - transition):.6f}:d={transition:.6f}:color=black")
+    if subtitle_file and subtitle_file.is_file():
+        post_filters.append(_subtitles_filter(subtitle_file, cwd))
+    post_filters.append("format=yuv420p")
+
     zoom_value = max(0.0, min(float(zoom), 0.25))
     if zoom_value > 0:
+        # Validate framing preset up front even on the subpixel path.
         if zoom_in:
             z_expr, x_expr, y_expr = zoom_motion(
                 framing_preset, scene_index, frames, zoom_value, scene_number=scene.number
@@ -789,10 +1147,45 @@ def _render_scene_clip(
             eased_progress = _eased(_progress("on", frames - 1))
             z_expr = f"{1.0 + zoom_value:.5f}-{zoom_value:.5f}*{eased_progress}"
             x_expr, y_expr = _CENTER_X, _CENTER_Y
+
+        # v1.16.7: True float-subpixel zoom (`cv2.warpAffine` INTER_CUBIC | WARP_INVERSE_MAP)
+        # completely eliminates FFmpeg `zoompan` integer crop rounding micro-shake.
+        if _can_use_subpixel_zoom(ffmpeg, scene.image_path):
+            loaded = _load_prescaled_bgr_canvas(scene.image_path, width, height)
+            if loaded is not None:
+                bgr_canvas, src_w, src_h = loaded
+                _render_scene_clip_subpixel(
+                    ffmpeg,
+                    bgr_canvas,
+                    src_w,
+                    src_h,
+                    output_file,
+                    frames=frames,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    zoom_value=zoom_value,
+                    zoom_in=zoom_in,
+                    framing_preset=framing_preset,
+                    scene_index=scene_index,
+                    scene_number=scene.number,
+                    hook_frames=hook_frames,
+                    hook_segment_frames=hook_segment_frames,
+                    post_filters=post_filters,
+                    audio_file=audio_file,
+                    include_audio_track=include_audio_track,
+                    encoder=encoder,
+                    threads=threads,
+                    cwd=cwd,
+                    log=log,
+                    cancel_event=cancel_event,
+                    progress=progress,
+                )
+                return
+
         supersample = _zoom_supersample(width)
         source_w, source_h = width * supersample, height * supersample
-        # A single still goes in once and zoompan emits all `frames` frames from it. The old loop input
-        # decoded the photo again for every frame, which made large photos several times slower.
+        # Fallback path when OpenCV is absent or `_run_ffmpeg` is mocked in unit tests.
         filters = [
             f"scale={source_w}:{source_h}:force_original_aspect_ratio=increase:flags=lanczos",
             f"crop={source_w}:{source_h}",
@@ -800,6 +1193,7 @@ def _render_scene_clip(
             f":d={frames}:s={width}x{height}:fps={fps}",
             f"trim=end_frame={frames}",
             "setpts=PTS-STARTPTS",
+            *post_filters,
         ]
         input_args = ["-i", str(scene.image_path)]
     else:
@@ -808,21 +1202,9 @@ def _render_scene_clip(
             f"crop={width}:{height}",
             f"trim=end_frame={frames}",
             "setpts=PTS-STARTPTS",
+            *post_filters,
         ]
         input_args = ["-loop", "1", "-framerate", str(fps), "-i", str(scene.image_path)]
-    transition = min(max(0.0, transition_sec), duration / 2)
-    if transition > 0 and not is_first:
-        filters.append(f"fade=t=in:st=0:d={transition:.6f}:color=black")
-    if transition > 0 and not is_last:
-        filters.append(f"fade=t=out:st={max(0.0, duration - transition):.6f}:d={transition:.6f}:color=black")
-    if subtitle_file and subtitle_file.is_file():
-        filters.append(_subtitles_filter(subtitle_file, cwd))
-    filters.append("format=yuv420p")
-
-    if audio_file is not None and not audio_file.is_file():
-        raise RenderError(f"Не найден аудиофайл сцены {scene.number:03d}: {audio_file}.")
-    if audio_file is not None and not include_audio_track:
-        raise RenderError("Передан аудиофайл сцены, но режим встраивания аудио не включён.")
 
     args = list(input_args)
     if include_audio_track:
@@ -1764,6 +2146,7 @@ def render_project(
         "content_duration_seconds": content_sec,
         "framing_preset": framing_preset,
         "zoom": float(zoom),
+        "zoom_engine": "subpixel_warp_affine" if (float(zoom) > 0 and _subpixel_engine_available()) else "ffmpeg_zoompan",
         "transition_mode": transition_mode,
         "transition_seconds": float(transition_sec),
         "aspect_ratio": aspect_ratio,

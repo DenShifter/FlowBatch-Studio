@@ -16,6 +16,7 @@ class SceneSpec:
     narration_ru: str = ""
     narration_nl: str = ""
     narration_de: str = ""
+    narration_uk: str = ""
     narration_by_lang: dict[str, str] = field(default_factory=dict)
     source_line: int = 0
     warnings: list[str] = field(default_factory=list)
@@ -30,6 +31,8 @@ class SceneSpec:
             return (self.narration_nl or self.narration_by_lang.get("nl") or "").strip()
         if lang == "de":
             return (self.narration_de or self.narration_by_lang.get("de") or "").strip()
+        if lang == "uk":
+            return (self.narration_uk or self.narration_by_lang.get("uk") or "").strip()
         return str(self.narration_by_lang.get(lang) or "").strip()
 
     @property
@@ -49,6 +52,7 @@ class SceneSpec:
             "narration_ru": self.narration_ru,
             "narration_nl": self.narration_nl,
             "narration_de": self.narration_de,
+            "narration_uk": self.narration_uk,
             "narration_by_lang": dict(self.narration_by_lang),
             "image_path": str(self.image_path) if self.image_path else None,
             "audio_path": str(self.audio_path) if self.audio_path else None,
