@@ -44,7 +44,7 @@ TORCH_INDEX = "https://download.pytorch.org/whl/cu124"
 # 1.15.52: the set that imports and synthesizes (checked on Python 3.12 and 3.13, torch 2.6.0 + CPU build).
 # chatterbox-tts 0.1.7 requires transformers 5.2.0; the pin is repeated here so a later install cannot move it.
 ENGINE_PACKAGES = [f"chatterbox-tts=={ENGINE_VERSION}", "transformers==5.2.0"]
-STRESS_PACKAGES = ["ruaccent==1.6.0", "onnxruntime", "razdel"]
+STRESS_PACKAGES = ["ruaccent==1.6.0", "onnxruntime", "razdel", "num2words"]
 # 1.15.53: the audio stack. soundfile needs cffi, and cffi's native module _cffi_backend must match this Python.
 # Reinstalled with --force-reinstall --no-cache-dir on every install, so a damaged copy is replaced.
 AUDIO_PACKAGES = ["cffi", "soundfile"]

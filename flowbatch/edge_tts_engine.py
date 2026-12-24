@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .languages import VOICE_LANGUAGES, language_name
 from .local_tts import LocalVoiceError
+from .tts_normalizer import normalize_text_for_tts
 from .voice import clean_narration_for_tts
 
 # Curated neural voices per FlowBatch language code: (voice_id, display_label)
@@ -48,8 +49,8 @@ EDGE_TTS_VOICES: dict[str, tuple[tuple[str, str], ...]] = {
         ("en-GB-RyanNeural", "en-GB-RyanNeural · Мужской, британский (UK)"),
     ),
     "uk": (
-        ("uk-UA-OstapNeural", "uk-UA-OstapNeural · Мужской"),
-        ("uk-UA-PolinaNeural", "uk-UA-PolinaNeural · Женский"),
+        ("uk-UA-OstapNeural", "uk-UA-OstapNeural · Мужской, дикторский (Українська)"),
+        ("uk-UA-PolinaNeural", "uk-UA-PolinaNeural · Женский, чёткий (Українська)"),
     ),
     "fr": (
         ("fr-FR-HenriNeural", "fr-FR-HenriNeural · Мужской"),
@@ -218,14 +219,17 @@ def _convert_mp3_to_wav(ffmpeg: str | None, mp3_path: Path, wav_path: Path) -> N
 class EdgeTtsSynthesizer:
     """Adapter compatible with `LocalVoiceJob` (`synthesize(text, target)` + `close()`)."""
 
-    def __init__(self, voice_id: str, ffmpeg: str | None, *, rate: str = "+0%") -> None:
+    def __init__(self, voice_id: str, ffmpeg: str | None, *, rate: str = "+0%", language: str | None = None) -> None:
         self.voice_id = voice_id
         self.ffmpeg = ffmpeg
         self.rate = rate
+        inferred_lang = (language or voice_id.split("-", 1)[0] or "en").strip().lower()
+        self.language = inferred_lang
         self.running_note = f"Edge-TTS ({voice_id}): озвучиваю сцены…"
 
     def synthesize(self, text: str, target: Path) -> None:
         cleaned = clean_narration_for_tts(text)
+        cleaned = normalize_text_for_tts(cleaned, language=self.language)
         if not cleaned:
             raise LocalVoiceError("Текст сцены пуст после очистки ремарок.")
         target = Path(target)

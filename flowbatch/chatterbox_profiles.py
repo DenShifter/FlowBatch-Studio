@@ -52,8 +52,10 @@ CHATTERBOX_LANGUAGES: dict[str, str] = {
     "zh": "Китайский",
 }
 
-# Languages Chatterbox does not support. Ukrainian is produced through Google AI Studio.
-NOT_SUPPORTED_NOTE = {"uk": "Украинский не поддерживается Chatterbox: используйте Google AI Studio."}
+# Languages Chatterbox does not support natively (ResembleAI/chatterbox 0.1.7 has 23 language tokens and lacks `uk`).
+NOT_SUPPORTED_NOTE = {
+    "uk": "Украинский не входит в 23 нативных языка модели Chatterbox: используйте нейросетевые голоса Edge-TTS (uk-UA-OstapNeural / uk-UA-PolinaNeural) или Google AI Studio.",
+}
 
 MIN_SECONDS = 3.0
 MAX_SECONDS = 30.0

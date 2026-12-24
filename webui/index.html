@@ -297,7 +297,7 @@
   </nav>
   <div class="sidebar-spacer"></div>
   <div class="side-project"><div class="side-project-title">Текущий проект</div><div class="side-project-row"><span class="project-dot"></span><div style="min-width:0"><div class="side-project-name" id="sideProjectName">Мой проект</div><div class="side-project-sub" id="sideProjectSub">Пока нет мастер-промпта</div></div></div></div>
-  <div class="sidebar-foot"><span><i class="online-dot"></i>LOCAL WORKSPACE</span><span>v1.16.6</span></div>
+  <div class="sidebar-foot"><span><i class="online-dot"></i>LOCAL WORKSPACE</span><span>v1.16.7</span></div>
 </aside>
 <main class="main">
   <header class="topbar">
@@ -334,7 +334,7 @@
       </div>
       <button class="primary-btn next-step-btn" id="nextStepButton"><svg class="icon"><use href="#i-arrow"/></svg><span>Загрузить TXT</span></button>
     </div>
-    <section class="panel auto-panel" id="autoPanel"><div class="panel-header"><div><h2>Автоматический режим</h2><p>Фото в Google Flow → озвучка (AI Studio, Edge-TTS или Chatterbox на этом компьютере) → монтаж. Нажмите одну кнопку: программа сама переключит вкладки Flow и AI Studio и вернётся сюда. Chrome с расширением FlowBatch должен быть открыт в этом профиле. Повторный запуск пропускает уже готовое.</p></div><span class="pill" id="autoStatePill">выключен</span></div><div class="auto-steps" id="autoSteps"></div><div class="upload-note" id="autoMessage"></div><div class="control" style="margin:8px 0"><label for="autoVoiceEngine">Озвучка в автоматическом режиме</label><select id="autoVoiceEngine"><option value="ai">Google AI Studio (Gemini TTS, через очередь)</option><option value="edge">Edge-TTS (нейросетевые голоса nl-NL / de-DE / ru-RU / en-US без квоты Google)</option><option value="local">Chatterbox на этом компьютере (без квоты Google)</option></select></div><div class="form-row"><button class="primary-btn" id="autoStart"><svg class="icon"><use href="#i-play"/></svg>Запустить автоматический режим</button><button class="secondary-btn" id="autoStop">Остановить</button></div></section>
+    <section class="panel auto-panel" id="autoPanel"><div class="panel-header"><div><h2>Автоматический режим</h2><p>Фото в Google Flow → озвучка (AI Studio, Edge-TTS или Chatterbox на этом компьютере) → монтаж. Нажмите одну кнопку: программа сама переключит вкладки Flow и AI Studio и вернётся сюда. Chrome с расширением FlowBatch должен быть открыт в этом профиле. Повторный запуск пропускает уже готовое.</p></div><span class="pill" id="autoStatePill">выключен</span></div><div class="auto-steps" id="autoSteps"></div><div class="upload-note" id="autoMessage"></div><div class="control" style="margin:8px 0"><label for="autoVoiceEngine">Озвучка в автоматическом режиме</label><select id="autoVoiceEngine"><option value="ai">Google AI Studio (Gemini TTS, через очередь)</option><option value="edge">Edge-TTS (нейросетевые голоса uk-UA / nl-NL / de-DE / ru-RU / en-US без квоты Google)</option><option value="local">Chatterbox на этом компьютере (без квоты Google)</option></select></div><div class="form-row"><button class="primary-btn" id="autoStart"><svg class="icon"><use href="#i-play"/></svg>Запустить автоматический режим</button><button class="secondary-btn" id="autoStop">Остановить</button></div></section>
     <div class="stats">
       <div class="stat-card"><div class="stat-icon"><svg class="icon"><use href="#i-film"/></svg></div><div><div class="stat-label">Сцены</div><div class="stat-value" id="statScenes">0</div><div class="stat-sub">из мастер-промпта</div></div></div>
       <div class="stat-card"><div class="stat-icon blue"><svg class="icon"><use href="#i-image"/></svg></div><div><div class="stat-label">Фотографии</div><div class="stat-value" id="statImages">0</div><div class="stat-sub">совпадают по номеру</div></div></div>
@@ -397,12 +397,12 @@
   <section class="page" id="page-voice">
   <div class="engine-switch" id="voiceEngineSwitch" role="group" aria-label="Способ озвучки">
     <button type="button" class="engine-btn" data-engine="ai" aria-pressed="false"><b>Google AI Studio</b><small>Gemini TTS через ваш аккаунт; действует квота Google.</small></button>
-    <button type="button" class="engine-btn" data-engine="edge" aria-pressed="false"><b>Edge-TTS (NL / DE / RU / EN)</b><small>Нейросетевые голоса Microsoft (Maarten, Colette, Conrad, Killian, Katja и др.) без квоты Google.</small></button>
+    <button type="button" class="engine-btn" data-engine="edge" aria-pressed="false"><b>Edge-TTS (UK / NL / DE / RU / EN)</b><small>Нейросетевые голоса Microsoft (Ostap, Polina, Maarten, Conrad, Katja и др.) без квоты Google.</small></button>
     <button type="button" class="engine-btn" data-engine="local" aria-pressed="false"><b>Озвучка на этом компьютере</b><small>Chatterbox на видеокарте: голос по вашему образцу, без квоты Google.</small></button>
   </div>
   <div class="callout voice-skipped-box" id="voiceSkippedBox" hidden><svg class="icon"><use href="#i-info"/></svg><span id="voiceSkippedText"></span><button class="secondary-btn action-btn" id="voiceSkippedClear" type="button">Вернуть пропущенные сцены в очередь</button></div>
   <section class="panel local-voice-panel engine-edge" id="edgeVoicePanel">
-    <div class="panel-header"><div><h2>Edge-TTS · Нейросетевые голоса (NL / DE / RU / EN)</h2><p>Быстрая озвучка на серверах Edge без квоты Google AI Studio и без видеокарты. Если в сценарии есть теги <code>Озвучка (NL):</code>, <code>Озвучка (DE):</code> или <code>Озвучка (RU):</code>, текст передаётся напрямую в TTS без машинного перевода; ремарки <code>(*...*)</code> автоматически удаляются.</p></div><span class="local-voice-badge ready" id="edgeVoiceBadge">готов</span></div>
+    <div class="panel-header"><div><h2>Edge-TTS · Нейросетевые голоса (UK / NL / DE / RU / EN)</h2><p>Быстрая озвучка на серверах Edge без квоты Google AI Studio и без видеокарты. Если в сценарии есть теги <code>Озвучка (UK):</code> / <code>Озвучка (UA):</code>, <code>Озвучка (NL):</code>, <code>Озвучка (DE):</code> или <code>Озвучка (RU):</code>, текст передаётся напрямую в TTS без машинного перевода; ремарки <code>(*...*)</code> автоматически удаляются.</p></div><span class="local-voice-badge ready" id="edgeVoiceBadge">готов</span></div>
     <div class="lv-block" style="border-top:none;margin-top:0;padding-top:0">
       <div class="voice-languages" id="edgeVoiceLanguages"><div class="voice-languages-head"><b>Языки озвучки</b><small>Отметьте языки (например, Нидерландский NL или Немецкий DE) и выберите диктора для каждого языка ниже.</small></div><label class="toggle-line voice-ready-toggle" style="margin:6px 0 8px;display:flex;align-items:center;gap:8px;font-size:13px"><input type="checkbox" id="edgeVoiceUseReadyText"><span>Использовать готовый текст без перевода</span></label><div class="voice-language-list" id="edgeVoiceLanguageList" data-lang-list="edge"></div></div>
       <div id="edgeVoiceRows"></div>
@@ -427,7 +427,7 @@
         <div class="local-voice-actions"><button class="secondary-btn" id="lvCancel" type="button">Отмена</button><button class="primary-btn" id="lvSave" type="button">Создать голос</button></div>
       </div>
       <div class="lv-profiles" id="lvProfiles"></div>
-      <div class="lv-languages"><div class="lv-langs-title"><b>Поддерживаемые языки Chatterbox</b><small>Для озвучки на каждом языке нужен свой голос: создайте его выше. Украинского здесь нет, для него используйте Google AI Studio.</small></div><div id="lvLanguagesList"></div></div>
+      <div class="lv-languages"><div class="lv-langs-title"><b>Поддерживаемые языки Chatterbox</b><small>Для озвучки на каждом языке нужен свой голос: создайте его выше. Украинского в модели Chatterbox нет — для качественной украинской озвучки используйте Edge-TTS (Ostap / Polina) или Google AI Studio.</small></div><div id="lvLanguagesList"></div></div>
     </div>
 
     <div class="lv-block">

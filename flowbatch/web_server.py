@@ -76,6 +76,7 @@ from . import word_align, updater
 from .updater import UpdateError
 from . import chatterbox_engine, chatterbox_profiles, edge_tts_engine, local_tts
 from .local_tts import LocalVoiceError, LocalVoiceJob
+from .tts_normalizer import normalize_text_for_tts
 from .voice import (
     DEFAULT_VOICE_DIRECTION,
     VOICE_MODEL_ID,
@@ -340,15 +341,15 @@ _IMAGE_PROMPT_HEADER = re.compile(
 _GENERIC_PROMPT_HEADER = re.compile(r"^\s*(?:prompt|промпт)\s*[:：]\s*(?P<inline>.*)$", re.I)
 _DESCRIPTION_HEADER = re.compile(r"^\s*(?:описание изображения|visual description)\s*(?:\([^)]*\))?\s*[:：]\s*(?P<inline>.*)$", re.I)
 _METADATA_LINE = re.compile(
-    r"^\s*(?:narration(?:\s+(?:excerpt|fragment|text))?|voice[- ]?over|озвучка|spreker|verteller|sprecher(?:text)?|"
-    r"описание изображения|монтаж|текст на экране|on[- ]screen text|editing notes?)"
+    r"^\s*(?:narration(?:\s+(?:excerpt|fragment|text))?|voice[- ]?over|озвучка|озвучення|диктор(?:ський\s+текст)?|spreker|verteller|sprecher(?:text)?|"
+    r"описание изображения|опис зображення|монтаж|текст на экране|текст на екрані|on[- ]screen text|editing notes?)"
     r"(?:\s*\([^)]*\))?\s*[:：—-]",
     re.I,
 )
 _END_DOCUMENT_SECTION = re.compile(
-    r"^\s*\d{1,2}\.\s+(?:полный\s+(?:русский|нидерландский|голландский|немецкий)\s+текст\s+озвучки|"
-    r"volledige\s+nederlandse\b|vollst[aä]ndiger\s+deutscher\b|"
-    r"расч[её]т хронометража|"
+    r"^\s*\d{1,2}\.\s+(?:полный\s+(?:русский|украинский|нидерландский|голландский|немецкий)\s+текст\s+озвучки|"
+    r"повний\s+український\s+текст\b|volledige\s+nederlandse\b|vollst[aä]ndiger\s+deutscher\b|"
+    r"расч[её]т хронометража|розрахунок хронометражу|"
     r"последовательный список промптов|инструкци(?:я|и) по генерации изображений|"
     r"инструкци(?:я|и) по монтажу|финальный контроль качества|"
     r"итоговые(?:\s+производственные)? показатели)\b",
@@ -2665,7 +2666,16 @@ class WebState:
                 if not narration:
                     raise ValueError(f"После очистки технических ремарок в скобках текст озвучки сцены {number:03d} оказался пустым.")
                 seed = f"{seed_base}:{number}:{code}"
-                speech_text = narration if model.startswith("gemini-3.8-") else add_random_short_pause_cues(narration, seed=seed)
+                spoken_narration = normalize_text_for_tts(
+                    narration,
+                    language=code,
+                    apply_uk_stress=(code == "uk"),
+                ) or narration
+                speech_text = (
+                    spoken_narration
+                    if model.startswith("gemini-3.8-")
+                    else add_random_short_pause_cues(spoken_narration, seed=seed)
+                )
                 track_texts[code] = {
                     "number": number,
                     "narration": narration,
@@ -3142,7 +3152,10 @@ class WebState:
             return items, note
 
         def load(_key):
-            return edge_tts_engine.EdgeTtsSynthesizer(resolved_voice, ffmpeg_bin, rate=rate)
+            try:
+                return edge_tts_engine.EdgeTtsSynthesizer(resolved_voice, ffmpeg_bin, rate=rate, language=code)
+            except TypeError:
+                return edge_tts_engine.EdgeTtsSynthesizer(resolved_voice, ffmpeg_bin, rate=rate)
 
         return build_items, load
 
@@ -5383,7 +5396,7 @@ def _is_local_origin(origin: str) -> bool:
 
 
 class FlowBatchHandler(BaseHTTPRequestHandler):
-    server_version = "FlowBatchLocal/1.16.6"
+    server_version = "FlowBatchLocal/1.16.7"
 
     @property
     def state(self) -> WebState:

@@ -35,7 +35,7 @@ _NARRATION_FALLBACK_RE = re.compile(
     re.I,
 )
 _NARRATION_LABEL_RE = re.compile(
-    r"^\s*(?:narration|voice[- ]?over|озвучка|spreker|verteller|sprecher(?:text)?)"
+    r"^\s*(?:narration|voice[- ]?over|озвучка|озвучення|диктор(?:ський\s+текст)?|spreker|verteller|sprecher(?:text)?)"
     r"(?:\s+(?:excerpt|fragment|text|текст))?"
     r"(?:\s*\((?P<lang>[^)]*)\))?\s*[:：—-]\s*(?P<text>.*?)\s*$",
     re.I,
@@ -69,26 +69,37 @@ _FULL_NARRATION_LANG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.I,
         ),
     ),
+    (
+        "uk",
+        re.compile(
+            r"^\s*(?:#{1,6}\s*)?(?:\*{1,2})?(?:\d{1,2}\s*[.)]\s*)?"
+            r"(?:полный\s+украинский\s+текст\s+озвучки|"
+            r"повний\s+український\s+текст\s+(?:озвучення|озвучки|диктора)|"
+            r"full\s+ukrainian\s+(?:voice[- ]?over|narration)(?:\s+text)?)\b.*$",
+            re.I,
+        ),
+    ),
 )
 _NARRATION_BLOCK_END_RE = re.compile(
     r"^\s*(?:"
-    r"(?:image|visual)\s+prompt|prompt(?:\s+(?:for\s+)?(?:image|photo))?|промпт(?:\s+(?:для\s+)?(?:изображени[яе]|фото))?|"
-    r"описание изображения|visual description|монтаж|editing(?:\s+notes?)?|"
-    r"текст на экране|on[- ]screen text|screen text|"
-    r"narration|voice[- ]?over|озвучка|spreker|verteller|sprecher(?:text)?|scene|сцена|"
+    r"(?:image|visual)\s+prompt|prompt(?:\s+(?:for\s+)?(?:image|photo))?|промпт(?:\s+(?:для\s+)?(?:изображени[яе]|фото|зображення))?|"
+    r"описание изображения|опис зображення|visual description|монтаж|editing(?:\s+notes?)?|"
+    r"текст на экране|текст на екрані|on[- ]screen text|screen text|"
+    r"narration|voice[- ]?over|озвучка|озвучення|диктор(?:ський\s+текст)?|spreker|verteller|sprecher(?:text)?|scene|сцена|"
     r"music|sound(?:\s+effects?)?|sfx"
-    r")\b(?:\s*\([^)]*\))?(?:\s*[-—–]\s*(?:english|en|английский|англ\.?|russian|ru|русский|рус\.?|dutch|nl|nederlands|нидерландский|german|de|deutsch|немецкий)\s*)?\s*[:：—-]|"
-    r"\s*(?:#{1,6}\s*)?\d{1,2}\.\s+(?:полный\s+(?:русский|нидерландский|голландский|немецкий)\s+текст\s+озвучки|расч[её]т\s+хронометража|последовательный\s+список\s+промптов|инструкци(?:я|и)\s+по\s+(?:генерации|монтажу)|финальный\s+контроль\s+качества|итоговые\b)",
+    r")\b(?:\s*\([^)]*\))?(?:\s*[-—–]\s*(?:english|en|английский|англ\.?|russian|ru|русский|рус\.?|ukrainian|uk|ua|украинский|українська|укр\.?|dutch|nl|nederlands|нидерландский|german|de|deutsch|немецкий)\s*)?\s*[:：—-]|"
+    r"\s*(?:#{1,6}\s*)?\d{1,2}\.\s+(?:полный\s+(?:русский|украинский|нидерландский|голландский|немецкий)\s+текст\s+озвучки|повний\s+український\s+текст\s+(?:озвучення|озвучки)|расч[её]т\s+хронометража|розрахунок\s+хронометражу|последовательный\s+список\s+промптов|инструкци(?:я|и)\s+по\s+(?:генерации|монтажу)|финальный\s+контроль\s+качества|итоговые\b)",
     re.I,
 )
 _FULL_RU_SECTION_HEADER_RE = _FULL_NARRATION_LANG_PATTERNS[0][1]
 _NEXT_MAJOR_SECTION_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?(?:\*{1,2})?(?:\d{1,2}\s*[.)]\s+)?"
-    r"(?:расч[её]т\s+хронометража|последовательный\s+список\s+промптов|"
+    r"(?:расч[её]т\s+хронометража|розрахунок\s+хронометражу|последовательный\s+список\s+промптов|"
     r"инструкци(?:я|и)\s+по\s+(?:генерации|монтажу)|финальный\s+контроль\s+качества|"
-    r"итоговые\b|полный\s+(?:английский|english|русский|нидерландский|голландский|немецкий)\s+текст\b|"
-    r"volledige\s+nederlandse\b|vollst[aä]ndiger\s+deutscher\b|full\s+(?:russian|dutch|german|english)\s+(?:voice[- ]?over|narration)\b)|"
-    r"^\s*(?:#{1,6}\s*)?(?:\*{1,2})?\d{1,2}\s*[.)]\s+[A-ZА-ЯЁÄÖÜß\s]{6,}",
+    r"итоговые\b|полный\s+(?:английский|english|русский|украинский|нидерландский|голландский|немецкий)\s+текст\b|"
+    r"повний\s+український\s+текст\b|"
+    r"volledige\s+nederlandse\b|vollst[aä]ndiger\s+deutscher\b|full\s+(?:russian|ukrainian|dutch|german|english)\s+(?:voice[- ]?over|narration)\b)|"
+    r"^\s*(?:#{1,6}\s*)?(?:\*{1,2})?\d{1,2}\s*[.)]\s+[A-ZА-ЯЁЄІЇҐÄÖÜß\s]{6,}",
     re.I,
 )
 _CHARACTER_BIBLE_HEADER_RE = re.compile(
@@ -264,7 +275,7 @@ def _normalize_label_lang(raw_lang: str | None) -> str:
         return "ru"
     if re.search(r"\b(?:en|eng|english|англ(?:ийский)?)\b", tag):
         return "en"
-    if re.search(r"\b(?:uk|ukr|ukrainian|укр(?:аїнськ\w*|аинский)?)\b", tag):
+    if re.search(r"\b(?:uk|ua|ukr|ukrainian|укр(?:аїнськ\w*|аинский)?)\b", tag):
         return "uk"
     if re.search(r"\b(?:fr|fra|fre|french|français|francais|франц(?:узский)?)\b", tag):
         return "fr"
@@ -504,6 +515,8 @@ def _set_scene_native_lang(scene: SceneSpec, code: str, text_val: str) -> None:
         scene.narration_nl = val
     elif code == "de":
         scene.narration_de = val
+    elif code == "uk":
+        scene.narration_uk = val
 
 
 def _apply_full_narration_block(
@@ -566,7 +579,7 @@ def parse_master_prompt(text: str) -> list[SceneSpec]:
     scene_part, full_tail = _strip_trailing_summary_sections(normalized)
     full_blocks = {
         code: extract_full_narration_block(full_tail or normalized, code)
-        for code in ("ru", "nl", "de")
+        for code in ("ru", "nl", "de", "uk")
     }
 
     lines = scene_part.split("\n")
@@ -596,6 +609,7 @@ def parse_master_prompt(text: str) -> list[SceneSpec]:
             or by_lang.get("ru")
             or by_lang.get("nl")
             or by_lang.get("de")
+            or by_lang.get("uk")
             or next(iter(by_lang.values()), "")
         )
         return [
@@ -606,6 +620,7 @@ def parse_master_prompt(text: str) -> list[SceneSpec]:
                 narration_ru=by_lang.get("ru", ""),
                 narration_nl=by_lang.get("nl", ""),
                 narration_de=by_lang.get("de", ""),
+                narration_uk=by_lang.get("uk", ""),
                 narration_by_lang=by_lang,
                 source_line=1,
             )
@@ -642,6 +657,7 @@ def parse_master_prompt(text: str) -> list[SceneSpec]:
             or by_lang.get("ru")
             or by_lang.get("nl")
             or by_lang.get("de")
+            or by_lang.get("uk")
             or next(iter(by_lang.values()), "")
         )
         scenes.append(
@@ -655,6 +671,7 @@ def parse_master_prompt(text: str) -> list[SceneSpec]:
                 narration_ru=by_lang.get("ru", ""),
                 narration_nl=by_lang.get("nl", ""),
                 narration_de=by_lang.get("de", ""),
+                narration_uk=by_lang.get("uk", ""),
                 narration_by_lang=by_lang,
                 source_line=line_index + 1,
                 warnings=warnings,
