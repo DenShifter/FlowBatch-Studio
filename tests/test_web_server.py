@@ -253,29 +253,32 @@ def test_new_multiline_package_keeps_flow_prompt_and_tts_narration_separate(tmp_
     assert "медленный zoom" not in voice_item["speech_text"]
 
 
-def test_capcut_does_not_reimport_separate_audio_when_scene_clips_embed_it(tmp_path, monkeypatch):
+def test_capcut_task_is_removed_and_claude_export_task_is_wired(tmp_path, monkeypatch):
     state = WebState(tmp_path / "workspace")
     state.save_upload(
         "master", "master.txt",
         "СЦЕНА 01: 00:00–00:03 (3 сек.)\nОзвучка (EN): Spoken line.\nIMAGE PROMPT — ENGLISH:\nVisual.".encode("utf-8"),
     )
-    state.save_upload("asset", "audio_ai_studio/001.wav", b"audio")
-    state.output_dir.mkdir(parents=True, exist_ok=True)
-    (state.output_dir / "final_video.mp4").write_bytes(b"final")
-    scene_dir = state.output_dir / "scene_clips"
-    scene_dir.mkdir(parents=True, exist_ok=True)
-    (scene_dir / "Scene_001.mp4").write_bytes(b"embedded scene audio")
-    (state.output_dir / "render_manifest.json").write_text(
-        json.dumps({"scene_audio_embedded": True}), encoding="utf-8"
+    with pytest.raises(ValueError, match="Неизвестный тип задачи"):
+        state.start_task("capcut", {"include_final": True, "include_scenes": True})
+
+    # PNG header for scene 01 so claude_export validates scene image presence
+    png_1x1 = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
     )
+    state.save_upload("asset", "images_flow/001.png", png_1x1)
     captured = {}
     state.jobs.start = lambda name, function: captured.update(name=name, function=function)
-    monkeypatch.setattr(web_server, "capcut_upload", lambda files, *_args, **_kwargs: captured.update(files=list(files)))
 
-    state.start_task("capcut", {"include_final": False, "include_scenes": True})
+    state.start_task("claude_export", {"pack_zip": True, "fps": 30, "width": 1920, "height": 1080})
     captured["function"](lambda _text: None, lambda _phase, _value: None, threading.Event())
 
-    assert [path.name for path in captured["files"]] == ["Scene_001.mp4"]
+    export_dir = state.project_dir / "claude_export"
+    assert (export_dir / "manifest.json").is_file()
+    assert (export_dir / "CLAUDE_PROMPT.txt").is_file()
+    assert (export_dir / "assets" / "images" / "scene_001.png").is_file()
 
 
 def test_cp1251_txt_and_docx_master_uploads_are_decoded_and_parsed(tmp_path):

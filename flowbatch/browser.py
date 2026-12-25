@@ -18,7 +18,6 @@ ReadyCallback = Callable[[str], None]
 
 FLOW_URL = "https://labs.google/fx/tools/flow"
 AI_STUDIO_URL = AI_STUDIO_VOICE_URL
-CAPCUT_URL = "https://www.capcut.com/editor"
 _BROWSER_LOCK = threading.Lock()
 DEFAULT_FLOW_SCENE_PAUSE_SEC = 1.5
 DEFAULT_FLOW_SUBMIT_SETTLE_MS = 450
@@ -97,7 +96,6 @@ def _url_for_service(service: str) -> str:
     return {
         "flow": FLOW_URL,
         "voice": AI_STUDIO_URL,
-        "capcut": CAPCUT_URL,
     }.get(service, FLOW_URL)
 
 
@@ -139,7 +137,7 @@ async def _sign_in_window(
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto(_url_for_service(service), wait_until="domcontentloaded", timeout=90000)
         if log:
-            log("Открылся обычный браузер. Войдите в аккаунт Google/CapCut вручную, если это требуется.")
+            log("Открылся обычный браузер. Войдите в аккаунт вручную, если это требуется.")
         if ready_callback:
             ready_callback(page.url)
         while not done_event.is_set():
@@ -953,153 +951,5 @@ async def _wait_upload_idle(
             clear_since = clear_since or time.monotonic()
             if time.monotonic() - clear_since >= 3:
                 return
-    raise BrowserAutomationError(
-        "CapCut всё ещё показывает загрузку спустя заданное время. Проверьте Media → Uploads перед повтором."
-    )
+    raise BrowserAutomationError("Загрузка медиа не завершилась в отведённое время.")
 
-
-def _capcut_batches(files: list[Path], max_bytes: int = 12 * 1024 * 1024) -> list[list[Path]]:
-    batches: list[list[Path]] = []
-    current: list[Path] = []
-    size = 0
-    for file in files:
-        file_size = file.stat().st_size
-        if current and size + file_size > max_bytes:
-            batches.append(current)
-            current, size = [], 0
-        current.append(file)
-        size += file_size
-    if current:
-        batches.append(current)
-    return batches
-
-
-async def _find_capcut_upload_input(page):
-    inputs = page.locator("input[type='file']")
-    for index in range(min(await inputs.count(), 100)):
-        item = inputs.nth(index)
-        try:
-            if await item.is_disabled():
-                continue
-            accept = (await item.get_attribute("accept") or "").lower()
-            multiple = await item.get_attribute("multiple") is not None
-            broad = ("audio" in accept and ("image" in accept or "video" in accept)) or "*/*" in accept
-            if multiple and broad:
-                return item
-        except Exception:
-            continue
-    return None
-
-
-async def _open_capcut_upload_surface(page) -> bool:
-    controls = page.locator("button, [role='button'], [role='tab'], label")
-    viewport = page.viewport_size or {"width": 1440, "height": 900}
-    choices: list[tuple[int, object]] = []
-    for index in range(min(await controls.count(), 250)):
-        item = controls.nth(index)
-        if not await _visible(page, item):
-            continue
-        try:
-            text = await item.evaluate(
-                "el => [el.innerText,el.getAttribute('aria-label'),el.getAttribute('title')]."
-                "filter(Boolean).join(' ').replace(/\\s+/g,' ').trim()"
-            )
-            box = await item.bounding_box()
-            if not box:
-                continue
-            normalized = str(text).strip()
-            if not re.search(r"upload|загрузить|импорт", normalized, re.I):
-                continue
-            score = 0
-            if re.fullmatch(r"upload|загрузить|импорт", normalized, re.I):
-                score += 100
-            if re.search(r"upload from device|upload or drop your media here", normalized, re.I):
-                score += 80
-            if re.search(r"click to upload", normalized, re.I):
-                score -= 40
-            if box["x"] < viewport["width"] * 0.34:
-                score += 35
-            choices.append((score, item))
-        except Exception:
-            continue
-    if not choices:
-        return False
-    choices.sort(key=lambda pair: pair[0], reverse=True)
-    try:
-        await choices[0][1].click(timeout=5000)
-        await page.wait_for_timeout(900)
-        return True
-    except Exception:
-        return False
-
-
-async def _capcut_upload(
-    files: list[Path],
-    profile_dir: Path,
-    *,
-    log: LogCallback | None,
-    timeout_seconds: int,
-    cancel_event: threading.Event | None = None,
-) -> list[str]:
-    manager = context = None
-    try:
-        manager, context, page = await _new_task_page(profile_dir, CAPCUT_URL, True, log)
-        await page.wait_for_timeout(2500)
-        body = ""
-        try:
-            body = (await page.locator("body").inner_text(timeout=5000))[:30000]
-        except Exception:
-            pass
-        if re.search(r"sign in|log in|войти", body, re.I) and "uploads" not in body.lower():
-            raise BrowserAutomationError("CapCut просит войти. Войдите вручную через кнопку «Войти» и повторите импорт.")
-        if not re.search(r"\bUploads\b|upload from device|upload or drop your media here|you can also upload from", body, re.I):
-            raise BrowserAutomationError(
-                "Не удалось уверенно распознать Media → Uploads в CapCut. Откройте редактор и вкладку Uploads вручную, "
-                "затем повторите импорт."
-            )
-
-        valid_files = [Path(file).resolve() for file in files if Path(file).is_file()]
-        if not valid_files:
-            raise BrowserAutomationError("Нет готовых файлов для передачи в CapCut.")
-        batches = _capcut_batches(valid_files)
-        for batch_index, batch in enumerate(batches, 1):
-            _check_cancel(cancel_event)
-            chosen = await _find_capcut_upload_input(page)
-            if chosen is None and await _open_capcut_upload_surface(page):
-                chosen = await _find_capcut_upload_input(page)
-            if chosen is None:
-                raise BrowserAutomationError(
-                    "CapCut не показал широкое поле Media uploader. "
-                    "Это импорт в Uploads; автоматическая раскладка по таймлайну не выполняется."
-                )
-            await chosen.set_input_files([str(path) for path in batch], timeout=30000)
-            if log:
-                mb = sum(path.stat().st_size for path in batch) / 1048576
-                log(f"CapCut: передан пакет {batch_index}/{len(batches)} · {len(batch)} файлов · {mb:.1f} МБ.")
-            await _wait_upload_idle(page, timeout_seconds, log, cancel_event)
-        if log:
-            log("CapCut: индикаторы загрузки исчезли. Проверьте, что все материалы видны в Media → Uploads.")
-        return [str(path) for path in valid_files]
-    finally:
-        if manager and context:
-            await _close_task_page(manager, context)
-
-
-def capcut_upload(
-    files: Iterable[str | Path],
-    profile_dir: str | Path | None = None,
-    *,
-    log: LogCallback | None = None,
-    timeout_seconds: int = 900,
-    cancel_event: threading.Event | None = None,
-) -> list[str]:
-    paths = [Path(item) for item in files]
-    return asyncio.run(
-        _capcut_upload(
-            paths,
-            Path(profile_dir or default_profile_dir()),
-            log=log,
-            timeout_seconds=timeout_seconds,
-            cancel_event=cancel_event,
-        )
-    )

@@ -9,7 +9,7 @@ SERVER_PATH = ROOT / "flowbatch" / "web_server.py"
 def test_generated_media_controls_stay_in_their_respective_tabs():
     ui = UI_PATH.read_text(encoding="utf-8")
     photos = ui.split('<section class="page" id="page-photos">', 1)[1].split('<section class="page" id="page-voice">', 1)[0]
-    voice = ui.split('<section class="page" id="page-voice">', 1)[1].split('<section class="page" id="page-capcut">', 1)[0]
+    voice = ui.split('<section class="page" id="page-voice">', 1)[1].split('<section class="page" id="page-montage">', 1)[0]
 
     assert 'id="clearGeneratedPhotos"' in photos
     assert 'data-delete-generated-image="${number}"' in ui

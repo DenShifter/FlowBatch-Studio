@@ -373,4 +373,4 @@ def test_ukrainian_edge_tts_and_ai_studio_work_without_machine_translation(tmp_p
     assert "двадцять відсотків" in sent_texts[0]
     assert "тисяча шістсот сорок вісім" in sent_texts[1]
 
-    assert flowbatch.__version__ == "1.16.7"
+    assert flowbatch.__version__ == "1.16.8"
