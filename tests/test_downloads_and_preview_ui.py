@@ -25,14 +25,14 @@ def test_downloads_tab_holds_every_download_and_connection_block():
 def test_other_tabs_no_longer_carry_permanent_download_panels():
     assert 'id="refreshState"' not in page("page-settings")
     assert "FFmpeg / libass</h3>" not in page("page-settings")
-    assert 'id="wordAlignBox"' not in page("page-capcut")
+    assert 'id="wordAlignBox"' not in page("page-montage")
     assert "Подключить браузер</h2>" not in page("page-photos")
     assert "Подготовка AI Studio</h2>" not in page("page-voice")
     assert 'class="panel flow-setup-panel"' not in UI
 
 
 def test_tabs_show_a_link_line_instead_of_the_download_block():
-    montage, voice, photos = page("page-capcut"), page("page-voice"), page("page-photos")
+    montage, voice, photos = page("page-montage"), page("page-voice"), page("page-photos")
     for hint in ("hintFfmpeg", "hintAlign"):
         assert f'id="{hint}"' in montage and f'id="{hint}" hidden' in montage
     for hint in ("hintLanguages", "hintExtensionVoice"):
@@ -42,7 +42,7 @@ def test_tabs_show_a_link_line_instead_of_the_download_block():
 
 
 def test_subtitle_preview_is_on_montage_with_live_controls():
-    montage = page("page-capcut")
+    montage = page("page-montage")
     for element_id in ("subPreview", "subPreviewFrame", "subPreviewCaption", "subtitlePreviewText", "subtitlePreviewToggle"):
         assert f'id="{element_id}"' in montage, element_id
     assert "function renderSubtitlePreview()" in UI and "renderSubtitlePreview();" in UI.split("function updateSubtitleControlState(){", 1)[1][:80]

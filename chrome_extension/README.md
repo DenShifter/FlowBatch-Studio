@@ -92,7 +92,7 @@ This action does not start or resume a Flow/TTS queue. If an email is entered in
 - The Flow click handler accepts only validated visible controls from Flow page matches.
 - The TTS click handler accepts only messages from `https://aistudio.google.com/`.
 - The extension service worker connects only to the loopback app at `127.0.0.1` on ports 8765–8770 or 8080. It learns the exact origin from the FlowBatch bridge and can probe every supported port; no port is hardcoded as the only server address.
-- The extension captures only the new visible Flow image used by the active scene and writes it to the current project's `assets/images_flow/`. It does not enumerate Flow history or use a private image-generation API. TTS audio is captured from the visible AI Studio page and saved by FlowBatch in the current project; CapCut timelines are not opened.
+- The extension captures only the new visible Flow image used by the active scene and writes it to the current project's `assets/images_flow/`. It does not enumerate Flow history or use a private image-generation API. TTS audio is captured from the visible AI Studio page and saved by FlowBatch in the current project.
 - Google sign-in remains manual. Account switching is only the explicit operator-entered, visible workflow above; the extension does not inspect account counts, rotate identities, or switch after a quota error.
 - ADS Power or another Chromium fork is not verified. It must support Manifest V3 content scripts, the `storage` permission, `chrome.debugger` visible clicks, and the local FlowBatch origin; installing extensions alone does not guarantee compatibility.
 

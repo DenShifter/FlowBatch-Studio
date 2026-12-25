@@ -38,7 +38,8 @@ from .assets import (
     match_scene_images,
     match_scene_images_from_paths,
 )
-from .browser import capcut_upload, default_profile_dir, start_sign_in_window
+from .browser import default_profile_dir
+from .claude_export import claude_export_status, export_claude_package
 from .error_journal import ErrorJournal
 from .ffmpeg import FFmpegError, VIDEO_ENCODERS, check_ffmpeg, find_ffmpeg, validate_video_encoder
 from .prompt_parser import (
@@ -290,7 +291,7 @@ def final_video_name(code: str) -> str:
 def _add_named_copy(source: Path, target: Path, log) -> None:
     """Writes a second, readable name next to the finished video (a real copy, not a hard link:
     a re-render that truncates final_video.mp4 in place must not change the named file). The original
-    final_video*.mp4 names stay for the assembly, CapCut and skip_existing."""
+    final_video*.mp4 names stay for the assembly and skip_existing."""
     try:
         shutil.copy2(source, target)
         log(f"Копия с понятным именем: {target.name}")
@@ -1630,6 +1631,7 @@ class WebState:
                 "output_files": len(output_files),
             },
             "outputs": output_files,
+            "claude_export": claude_export_status(project_dir, project["name"]),
             "ffmpeg": ffmpeg_status,
             "auth": {"running": auth_alive, "service": self.auth_service},
             "flow_queue": flow_queue,
@@ -2369,10 +2371,10 @@ class WebState:
         }
 
     def montage_timer_snapshot(self) -> dict:
-        """Timer for FFmpeg assembly and CapCut transfer jobs; progress is the done/total measure."""
+        """Timer for FFmpeg assembly and Claude package export jobs; progress is the done/total measure."""
         job = self.jobs.snapshot()["job"]
         name = str(job.get("name") or "")
-        if not name.startswith(("FFmpeg", "CapCut")):
+        if not name.startswith(("FFmpeg", "Claude")):
             return self.montage_timer.snapshot()
         status = {"running": "running", "done": "done", "stopped": "stopped", "error": "done_with_errors"}.get(str(job.get("status") or ""), "idle")
         progress = int(round(float(job.get("progress") or 0)))
@@ -4378,27 +4380,24 @@ class WebState:
         return {"saved": rel.as_posix(), "size": size, "kind": "asset"}
 
     def start_signin(self, service: str) -> None:
-        if service != "capcut":
-            raise ValueError("Для Google Flow и AI Studio открывайте сервис в обычном браузере. FlowBatch не запускает автоматизированный вход Google.")
-        if self.auth_thread and self.auth_thread.is_alive():
-            raise RuntimeError("Окно входа уже открыто.")
-        if self.jobs.snapshot()["job"]["running"]:
-            raise RuntimeError("Сначала дождитесь завершения текущей задачи.")
-        done = threading.Event()
-        self.auth_done = done
-        self.auth_service = service
-        self.auth_thread = start_sign_in_window(
-            self.profile_dir,
-            service,
-            done,
-            ready_callback=lambda url: self.jobs.log(f"Открыта страница авторизации: {url}"),
-            log=self.jobs.log,
-        )
+        raise ValueError("Для Google Flow и AI Studio открывайте сервис в обычном браузере. FlowBatch не запускает автоматизированный вход Google.")
 
     def finish_signin(self) -> None:
         if self.auth_done:
             self.auth_done.set()
         self.auth_service = ""
+
+    def claude_export_snapshot(self) -> dict:
+        return claude_export_status(self.project_dir, self.current_name)
+
+    def open_claude_export_folder(self) -> dict:
+        folder = (self.project_dir / "claude_export").resolve()
+        if not folder.is_dir():
+            folder = self.project_dir.resolve()
+        if os.name == "nt" and hasattr(os, "startfile"):
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+            return {"opened": str(folder)}
+        return {"opened": str(folder), "manual": True}
 
     # ----- automatic mode: Flow images -> AI Studio voice -> render (flowbatch/pipeline.py) -----
 
@@ -5345,44 +5344,110 @@ class WebState:
             self.jobs.start("FFmpeg · нарезка Shorts", shorts_task)
             return
 
-        if action == "capcut":
-            final_video = output / "final_video.mp4"
-            if not final_video.is_file():
-                raise ValueError("Сначала соберите final_video.mp4.")
-            render_manifest = {}
-            manifest_path = output / "render_manifest.json"
-            if manifest_path.is_file():
-                try:
-                    render_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError, TypeError):
-                    render_manifest = {}
-            scene_audio_embedded = bool(render_manifest.get("scene_audio_embedded", False))
-            files: list[Path] = []
-            if options.get("include_final", True):
-                files.append(final_video)
-                for code in VOICE_LANGUAGES:
-                    if code == "en":
-                        continue
-                    video = output / f"final_video_{code}.mp4"
-                    if video.is_file() and video.stat().st_mtime_ns >= final_video.stat().st_mtime_ns:
-                        files.append(video)
-            if options.get("include_scenes", True):
-                files.extend(sorted((output / "scene_clips").glob("Scene_*.mp4"), key=lambda p: p.name.casefold()))
-                if not scene_audio_embedded:
-                    joined = output / "Narration_joined.wav"
-                    if joined.is_file():
-                        files.append(joined)
-                    else:
-                        files.extend(match_scene_audio(scenes, assets))
-            if not files:
-                raise ValueError("Нет файлов для импорта в CapCut.")
+        if action == "claude_export":
+            aspect_ratio = validate_aspect_ratio(options.get("aspect_ratio"))
+            fps = int(options.get("fps", 30))
+            if aspect_ratio == "9:16":
+                fps = SHORTS_FPS
+            if fps not in {24, 30, 60}:
+                raise ValueError("Выберите частоту кадров 24, 30 или 60 fps.")
+            width = SHORTS_WIDTH if aspect_ratio == "9:16" else int(options.get("width", 1920))
+            height = SHORTS_HEIGHT if aspect_ratio == "9:16" else int(options.get("height", 1080))
+            framing_preset = validate_framing_preset(options.get("framing_preset") or "ken_burns_alternating")
+            raw_transition_mode = str(options.get("transition_mode") or "xfade").strip().lower()
+            if raw_transition_mode not in {"fade", "xfade"}:
+                raw_transition_mode = "xfade"
+            transition_sec = float(options.get("transition_sec", DEFAULT_CROSSFADE_SEC))
+            raw_pad_tail = options.get("audio_pad_tail_sec", DEFAULT_AUDIO_PAD_TAIL_SEC)
+            audio_pad_tail = float(DEFAULT_AUDIO_PAD_TAIL_SEC if raw_pad_tail is None else raw_pad_tail)
+            pack_zip = bool(options.get("pack_zip", False))
 
-            def capcut_task(log, progress, cancel):
-                log(f"Импортирую {len(files)} файлов в Media → Uploads.")
-                capcut_upload(files, profile, log=log, cancel_event=cancel)
-                progress("Импорт в Uploads завершён", 100)
-                log("CapCut получил медиа в Uploads; автоматически на таймлайн клипы не расставлялись.")
-            self.jobs.start("CapCut Web · импорт медиа", capcut_task)
+            image_files = find_images(assets)
+            match_scene_images_from_paths(scenes, image_files)
+            timeline_plan = build_timeline_plan(scenes, fps, default_duration_sec=DEFAULT_FALLBACK_SCENE_SEC)
+            missing_images = [
+                f"{item.scene.number:03d}"
+                for item in timeline_plan.scheduled
+                if not item.scene.image_path or not item.scene.image_path.is_file()
+            ]
+            if missing_images:
+                raise ValueError(
+                    "Не найдены фото сцен для пакета Claude: " + ", ".join(missing_images) + ". Сначала подготовьте картинки всех активных сцен."
+                )
+
+            # Resolve preferred language for voiceover audio + voiceover_text
+            raw_lang = str(options.get("language") or "").strip().lower()
+            if not raw_lang:
+                opt_langs = normalize_languages(options.get("languages") or [], include_source=False)
+                native_langs = native_narration_languages(scenes)
+                if opt_langs:
+                    # Prefer a non-EN language if selected and present, else first selected
+                    non_en = [c for c in opt_langs if c != "en"]
+                    raw_lang = non_en[0] if non_en else opt_langs[0]
+                elif native_langs:
+                    raw_lang = native_langs[0]
+                else:
+                    raw_lang = "en"
+            chosen_lang = raw_lang if raw_lang in VOICE_LANGUAGES else "en"
+
+            all_audio = find_audio_files(assets)
+            if chosen_lang == "en":
+                match_scene_audio_from_paths(scenes, all_audio)
+                audio_by_scene = {s.number: s.audio_path for s in scenes if s.audio_path and s.audio_path.is_file()}
+            else:
+                audio_by_scene = match_scene_audio_language_from_paths(scenes, all_audio, chosen_lang)
+                if not audio_by_scene:
+                    # Fallback to any matched scene audio if language subfolder has none yet
+                    match_scene_audio_from_paths(scenes, all_audio)
+                    audio_by_scene = {s.number: s.audio_path for s in scenes if s.audio_path and s.audio_path.is_file()}
+
+            use_ready_text = self._parse_use_ready_text(options)
+            narration_by_scene: dict[int, str] = {}
+            if chosen_lang == "en":
+                for s in scenes:
+                    narration_by_scene[s.number] = s.narration
+            else:
+                cached = self._load_cached_translations(scenes, chosen_lang)
+                for s in scenes:
+                    native_txt = s.native_narration(chosen_lang) if hasattr(s, "native_narration") else ""
+                    narration_by_scene[s.number] = native_txt or cached.get(s.number) or s.narration
+                # If translator is installed and some scenes still lack translated text, translate cleanly
+                missing_vo = [s for s in scenes if s.narration.strip() and not (s.native_narration(chosen_lang) or cached.get(s.number))]
+                if missing_vo and not use_ready_text and is_language_installed(chosen_lang):
+                    try:
+                        extra = self._ensure_translated_narrations(missing_vo, chosen_lang)
+                        narration_by_scene.update(extra)
+                    except Exception:
+                        pass
+
+            ffmpeg_bin = find_ffmpeg(self.saved_ffmpeg_path() or None)
+            project_title = str(self.current_name or "").strip() or "FlowBatch Project"
+            target_project_dir = self.project_dir
+
+            def claude_task(log, progress, cancel):
+                export_claude_package(
+                    project_name=project_title,
+                    project_dir=target_project_dir,
+                    scenes=scenes,
+                    audio_by_scene=audio_by_scene,
+                    narration_by_scene=narration_by_scene,
+                    width=width,
+                    height=height,
+                    aspect_ratio=aspect_ratio,
+                    fps=fps,
+                    framing_preset=framing_preset,
+                    transition_mode=raw_transition_mode,
+                    transition_sec=transition_sec,
+                    audio_pad_tail_sec=audio_pad_tail,
+                    audio_driven_duration=True,
+                    pack_zip=pack_zip,
+                    ffmpeg=ffmpeg_bin,
+                    log=log,
+                    progress=progress,
+                    cancel_event=cancel,
+                )
+
+            self.jobs.start(f"Claude · экспорт пакета ({chosen_lang.upper()})", claude_task)
             return
 
         raise ValueError("Неизвестный тип задачи.")
@@ -5396,7 +5461,7 @@ def _is_local_origin(origin: str) -> bool:
 
 
 class FlowBatchHandler(BaseHTTPRequestHandler):
-    server_version = "FlowBatchLocal/1.16.7"
+    server_version = "FlowBatchLocal/1.16.8"
 
     @property
     def state(self) -> WebState:
@@ -5537,6 +5602,46 @@ class FlowBatchHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/shorts":
             self._send_json({"ok": True, **self.state.shorts_status()})
+            return
+        if parsed.path == "/api/claude-export/status":
+            self._send_json({"ok": True, **self.state.claude_export_snapshot()})
+            return
+        if parsed.path == "/api/claude-export/prompt":
+            p = (self.state.project_dir / "claude_export" / "CLAUDE_PROMPT.txt").resolve()
+            if not p.is_file():
+                self._send_json({"ok": False, "error": "CLAUDE_PROMPT.txt ещё не собран."}, 404)
+                return
+            self._send_json({"ok": True, "prompt": p.read_text(encoding="utf-8")})
+            return
+        if parsed.path == "/api/claude-export/file":
+            query = parse_qs(parsed.query)
+            kind = str(query.get("kind", [""])[0] or "").strip().lower()
+            try:
+                proj_root = self.state.project_dir.resolve()
+                if kind == "manifest":
+                    file_path = (proj_root / "claude_export" / "manifest.json").resolve()
+                elif kind == "prompt":
+                    file_path = (proj_root / "claude_export" / "CLAUDE_PROMPT.txt").resolve()
+                elif kind == "zip":
+                    zips = sorted(proj_root.glob("*_claude_pack.zip"), key=lambda z: z.stat().st_mtime, reverse=True)
+                    if not zips:
+                        raise FileNotFoundError
+                    file_path = zips[0].resolve()
+                else:
+                    raise FileNotFoundError
+                if proj_root not in file_path.parents or not file_path.is_file():
+                    raise FileNotFoundError
+                self.send_response(200)
+                self.send_header("Content-Type", mimetypes.guess_type(file_path.name)[0] or "application/octet-stream")
+                self.send_header("Content-Length", str(file_path.stat().st_size))
+                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(file_path.name)}")
+                self.end_headers()
+                with file_path.open("rb") as src:
+                    shutil.copyfileobj(src, self.wfile)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+            except Exception:
+                self._send_json({"error": "Файл экспорта Claude не найден."}, 404)
             return
         if parsed.path == "/api/subtitles/alignment":
             self._send_json({"ok": True, **self.state.word_align_status()})
@@ -6076,6 +6181,9 @@ class FlowBatchHandler(BaseHTTPRequestHandler):
                 data = self._read_json()
                 self.state.start_task(str(data.get("action", "")), data.get("options") or {})
                 self._send_json({"ok": True})
+                return
+            if parsed.path == "/api/claude-export/open-folder":
+                self._send_json({"ok": True, **self.state.open_claude_export_folder()})
                 return
             if parsed.path == "/api/stop":
                 self.state.jobs.stop()
